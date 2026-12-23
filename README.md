@@ -17,7 +17,7 @@
 
 ## 데이터 소스
 - 지수·원자재·종목: yfinance (Yahoo Finance)
-- 금리·신용·경기: FRED (`DGS10`, `BAMLH0A0HYM2`, `T10Y2Y`, `T10Y3M`, `DFF`, `CPIAUCSL`, `UNRATE`, `SAHMREALTIME`)
+- 금리·신용·경기: FRED (`DGS10`, `BAMLH0A0HYM2`, `T10Y2Y`, `T10Y3M`, `DFF`, `CPIAUCNS`, `UNRATE`, `SAHMREALTIME`)
 - 공포탐욕지수 + 구성 지표 7개: CNN 공개 JSON
 
 ---
@@ -55,7 +55,7 @@ streamlit run dashboard.py
 
 #### Option A. GitHub CLI(`gh`)로 한 번에
 ```bash
-cd C:\Users\김민수\Desktop\Claude_test5
+cd market-dashboard          # 이 프로젝트 폴더
 
 git init
 git add .
@@ -74,7 +74,7 @@ gh repo create market-dashboard --private --source=. --push
 4. README/.gitignore/license 추가하지 말 것 (이미 있음)
 5. **Create repository** → 안내된 명령어 실행:
 ```bash
-cd C:\Users\김민수\Desktop\Claude_test5
+cd market-dashboard          # 이 프로젝트 폴더
 git init
 git add .
 git commit -m "initial commit: market dashboard"
@@ -232,7 +232,7 @@ Streamlit Community Cloud 무료 플랜은 방문이 한동안 없으면 앱을 
 ## 📂 파일 구조
 
 ```
-Claude_test5/
+market-dashboard/
 ├── dashboard.py            # 메인 Streamlit 앱
 ├── data_fetch.py           # yfinance / FRED / CNN 데이터 수집
 ├── risk_interpreter.py     # 시장 위험 해석 로직

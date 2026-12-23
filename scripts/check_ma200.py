@@ -47,13 +47,18 @@ DRY_RUN = os.getenv("DRY_RUN", "") == "1"
 FORCE_SEND = os.getenv("FORCE_SEND", "").lower() == "true"
 
 
-def us_eastern_today():
-    # 미 동부 날짜 (DST 정확도를 위해 zoneinfo 우선, 실패 시 UTC-5 근사)
+def us_eastern_now():
+    # 미 동부 시각 (DST 정확도를 위해 zoneinfo 우선, 실패 시 UTC-5 근사)
     try:
         from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("America/New_York")).date()
+        return datetime.now(ZoneInfo("America/New_York"))
     except Exception:
-        return (datetime.now(timezone.utc) - timedelta(hours=5)).date()
+        return datetime.now(timezone.utc) - timedelta(hours=5)
+
+
+def latest_session_date():
+    """지금 판단해야 할 거래일. 예약 실행이 자정을 넘겨 밀려도 전날 장으로 본다."""
+    return (us_eastern_now() - timedelta(hours=8)).date()
 
 
 def fetch_close_series(primary: str, fallback: str):
@@ -363,12 +368,18 @@ def main() -> None:
               f"MA200={r['ma200']:,.2f} gap={r['gap_pct']:+.2f}% as_of={r['as_of']} → {ev}")
 
     # 휴장일/미갱신 데이터로 어제 이벤트가 재발송되는 것을 방지
-    fresh = all(r["as_of"] >= us_eastern_today() - timedelta(days=1) for r in results)
-    if not fresh and not (FORCE_SEND or DRY_RUN):
-        print("데이터가 최신이 아닙니다 (휴장일 추정) — 알림 판단 생략.")
-        return
+    # 지수별로 따진다 — 한 지수의 데이터가 늦어도 나머지 알림은 나가야 한다
+    session = latest_session_date()
+    stale = [r for r in results if r["as_of"] < session]
+    if not (FORCE_SEND or DRY_RUN):
+        if len(stale) == len(results):
+            print("데이터가 최신이 아닙니다 (휴장일 추정) — 알림 판단 생략.")
+            return
+        if stale:
+            names = ", ".join(r["name"] for r in stale)
+            print(f"::warning::데이터가 늦어 알림 판단에서 제외: {names}")
 
-    triggered = [r for r in results if r["events"]]
+    triggered = [r for r in results if r["events"] and (FORCE_SEND or DRY_RUN or r not in stale)]
     if triggered or FORCE_SEND:
         send_alert(results, triggered)
     else:

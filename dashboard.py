@@ -421,7 +421,8 @@ def password_gate() -> bool:
         return False
     entered = st.text_input("🔒 비밀번호", type="password")
     if entered:
-        if hmac.compare_digest(entered, pw):
+        # compare_digest는 문자열에 한글이 있으면 TypeError를 낸다 — 바이트로 비교한다
+        if hmac.compare_digest(entered.encode("utf-8"), pw.encode("utf-8")):
             st.session_state.auth_ok = True
             st.rerun()
         else:
@@ -548,7 +549,7 @@ def vol_card(name: str, ticker: str, levels: dict, interpret_fn):
         delta=f"{(last - prev):+.2f}",
         delta_color="inverse",
     )
-    st.caption(sig.headline)
+    st.caption(f"{sig.headline} · 기준일: {closes.index[-1].strftime('%Y-%m-%d')}")
 
     chart_df = df.tail(180).reset_index()
     fig = go.Figure()
@@ -567,7 +568,7 @@ def vol_card(name: str, ticker: str, levels: dict, interpret_fn):
         )
     fig.update_layout(
         **plotly_layout(),
-        height=200, margin=dict(l=10, r=10, t=10, b=10),
+        height=200, margin=dict(l=10, r=52, t=10, b=10),  # 오른쪽 경계선 이름이 잘리지 않을 폭
         showlegend=False,
         xaxis=dict(showgrid=False),
         yaxis=dict(showgrid=True, gridcolor=grid_color()),
@@ -612,7 +613,7 @@ def render_header():
     st.title("미국 시장 대시보드")
     hcol1, hcol2, hcol3 = st.columns([4, 1.2, 1])
     with hcol1:
-        st.caption(f"마지막 갱신: {dfetch.now_kst_str()}  •  데이터 캐시 1시간")
+        st.caption(f"화면 표시 시각: {dfetch.now_kst_str()}  •  데이터는 최대 1시간 전 것 (기준일은 각 시장 현지 날짜)")
     with hcol2:
         new_dark = st.toggle(
             "🌙 다크 모드",
@@ -667,14 +668,30 @@ def render_section_fear_greed():
                 st.markdown(f"- 1개월 전: `{float(fg['previous_1_month']):.1f}`")
             if fg.get("previous_1_year") is not None:
                 st.markdown(f"- 1년 전: `{float(fg['previous_1_year']):.1f}`")
+            published = kst_time(fg.get("timestamp"))
+            if published:
+                st.caption(f"CNN 기준 시각: {published}")
             st.caption("0–25 극단적 공포 / 25–45 공포 / 45–55 중립 / 55–75 탐욕 / 75–100 극단적 탐욕")
         comps = fg.get("components") or {}
         if comps:
             st.markdown("**구성 지표 7개** — 공포탐욕지수는 아래 지표를 평균한 값입니다 (0 극단적 공포 ↔ 100 극단적 탐욕)")
             st.markdown(fear_greed_components_html(comps), unsafe_allow_html=True)
     else:
-        err = fg.get("error", "알 수 없는 오류") if fg else "응답 없음"
-        st.warning(f"공포탐욕지수 조회 실패: {err}")
+        # 원문 오류(주소 포함 영어 메시지)는 서버 로그에만 남긴다
+        # !a: Windows 콘솔(cp949)에서 못 찍는 글자가 섞여도 섹션이 깨지지 않게 한다
+        print(f"[dashboard] 공포탐욕지수 조회 실패: {(fg or {}).get('error')!a}", flush=True)
+        st.warning("공포탐욕지수를 불러오지 못했습니다 — 잠시 후 자동으로 다시 시도합니다.")
+
+
+def kst_time(iso) -> str:
+    """CNN의 ISO 시각 → 'YYYY-MM-DD HH:MM KST'. 읽을 수 없으면 빈 문자열."""
+    try:
+        ts = pd.Timestamp(iso)
+        if ts.tzinfo is None:
+            return ""
+        return ts.tz_convert("Asia/Seoul").strftime("%Y-%m-%d %H:%M KST")
+    except (ValueError, TypeError):
+        return ""
 
 
 def fear_greed_color(score: float) -> str:
@@ -729,10 +746,8 @@ def render_section_bonds():
         if not yield_df.empty:
             latest_y = float(yield_df["value"].iloc[-1])
             prev_y = float(yield_df["value"].iloc[-2]) if len(yield_df) >= 2 else latest_y
-            st.metric(
-                "10Y 금리", f"{latest_y:.2f}%",
-                delta=f"{(latest_y - prev_y)*100:+.0f}bp", delta_color="off",
-            )
+            delta, _ = format_delta((latest_y - prev_y) * 100, "bp")
+            st.metric("10Y 금리", f"{latest_y:.2f}%", delta=delta, delta_color="off")
             st.caption(f"기준일: {yield_df['date'].iloc[-1].strftime('%Y-%m-%d')}")
         else:
             st.metric("10Y 금리", "데이터 없음")
@@ -742,10 +757,8 @@ def render_section_bonds():
         if not hy_df.empty:
             latest_h = float(hy_df["value"].iloc[-1])
             prev_h = float(hy_df["value"].iloc[-2]) if len(hy_df) >= 2 else latest_h
-            st.metric(
-                "HY 스프레드", f"{latest_h:.2f}%",
-                delta=f"{(latest_h - prev_h)*100:+.0f}bp", delta_color="inverse",
-            )
+            delta, flat = format_delta((latest_h - prev_h) * 100, "bp")
+            st.metric("HY 스프레드", f"{latest_h:.2f}%", delta=delta, delta_color="off" if flat else "inverse")
             st.caption(f"기준일: {hy_df['date'].iloc[-1].strftime('%Y-%m-%d')}")
         else:
             st.metric("HY 스프레드", "데이터 없음")
@@ -859,15 +872,17 @@ def render_section_risk():
     yield_df = dfetch.fetch_fred_series(config.FRED_SERIES["us_10y"], fred_key)
     hy_df = dfetch.fetch_fred_series(config.FRED_SERIES["hy_spread"], fred_key)
 
-    if yield_df.empty or hy_df.empty:
+    # 한 출처가 실패해도 받은 지표의 해석은 보여준다
+    no_data = pd.Series(dtype=float)
+    yield_sig = risk.interpret_10y(yield_df.get("value", no_data))
+    hy_sig = risk.interpret_hy_spread(hy_df.get("value", no_data))
+    combined = None
+    if not yield_df.empty and not hy_df.empty:
+        yc = (yield_df["value"].iloc[-1] - yield_df["value"].iloc[-6]) * 100 if len(yield_df) >= 6 else 0
+        hc = (hy_df["value"].iloc[-1] - hy_df["value"].iloc[-6]) * 100 if len(hy_df) >= 6 else 0
+        combined = risk.combine(yield_sig, hy_sig, yc, hc)
+    else:
         st.info(fred_caption(fred_key))
-        return
-
-    yield_sig = risk.interpret_10y(yield_df["value"])
-    hy_sig = risk.interpret_hy_spread(hy_df["value"])
-    yc = (yield_df["value"].iloc[-1] - yield_df["value"].iloc[-6]) * 100 if len(yield_df) >= 6 else 0
-    hc = (hy_df["value"].iloc[-1] - hy_df["value"].iloc[-6]) * 100 if len(hy_df) >= 6 else 0
-    combined = risk.combine(yield_sig, hy_sig, yc, hc)
 
     # 섹션 3과 같은 기간을 써서 캐시를 공유한다
     vix_df = dfetch.fetch_index_history("^VIX", period="1y")
@@ -890,38 +905,43 @@ def render_section_risk():
             st.markdown(f"#### {vix_sig.icon} VIX (주식 변동성)")
             st.markdown(f"**{vix_sig.headline}**")
             st.write(vix_sig.detail)
+        else:
+            st.caption("VIX 데이터 없음")
         if move_sig:
             st.markdown(f"#### {move_sig.icon} MOVE (채권 변동성)")
             st.markdown(f"**{move_sig.headline}**")
             st.write(move_sig.detail)
+        else:
+            st.caption("MOVE 데이터 없음")
 
     m = dfetch.fetch_macro(fred_key)
-    cycle = None
-    if not m["t10y2y"].empty and not m["t10y3m"].empty and not m["sahm"].empty:
-        curve_sig = risk.interpret_yield_curve(m["t10y2y"]["value"], m["t10y3m"]["value"])
-        sahm_sig = risk.interpret_sahm(m["sahm"]["value"])
-        cycle = risk.combine_cycle(curve_sig, sahm_sig)
-        ccols = st.columns(2)
-        with ccols[0]:
-            st.markdown(f"#### {curve_sig.icon} 장단기 금리차")
-            st.markdown(f"**{curve_sig.headline}**")
-            st.write(curve_sig.detail)
-        with ccols[1]:
-            st.markdown(f"#### {sahm_sig.icon} 삼의 법칙 (고용)")
-            st.markdown(f"**{sahm_sig.headline}**")
-            st.write(sahm_sig.detail)
+    curve_sig = risk.interpret_yield_curve(m["t10y2y"].get("value", no_data), m["t10y3m"].get("value", no_data))
+    sahm_sig = risk.interpret_sahm(m["sahm"].get("value", no_data))
+    cycle = risk.combine_cycle(curve_sig, sahm_sig)
+    ccols = st.columns(2)
+    with ccols[0]:
+        st.markdown(f"#### {curve_sig.icon} 장단기 금리차")
+        st.markdown(f"**{curve_sig.headline}**")
+        st.write(curve_sig.detail)
+    with ccols[1]:
+        st.markdown(f"#### {sahm_sig.icon} 삼의 법칙 (고용)")
+        st.markdown(f"**{sahm_sig.headline}**")
+        st.write(sahm_sig.detail)
 
     st.markdown("---")
     jcols = st.columns(2)
     with jcols[0]:
-        st.markdown(f"### {combined.icon} 금융시장 판단 (10Y + HY)")
-        st.markdown(f"**{combined.headline}**")
-        st.write(combined.detail)
-    if cycle:
-        with jcols[1]:
-            st.markdown(f"### {cycle.icon} 경기 사이클 판단")
-            st.markdown(f"**{cycle.headline}**")
-            st.write(cycle.detail)
+        if combined:
+            st.markdown(f"### {combined.icon} 금융시장 판단 (10Y + HY)")
+            st.markdown(f"**{combined.headline}**")
+            st.write(combined.detail)
+        else:
+            st.markdown("### 금융시장 판단 (10Y + HY)")
+            st.write("10년물 금리와 HY 스프레드를 모두 받아야 판단합니다.")
+    with jcols[1]:
+        st.markdown(f"### {cycle.icon} 경기 사이클 판단")
+        st.markdown(f"**{cycle.headline}**")
+        st.write(cycle.detail)
 
     with st.expander("🧭 해석 임계치 가이드"):
         st.markdown("""
@@ -979,6 +999,7 @@ def render_section_sectors():
         st.warning("섹터 데이터를 불러오지 못했습니다 — 잠시 후 새로고침해 주세요.")
         return
     missing = df.attrs.get("missing", [])
+    as_of, lagging = df.attrs.get("as_of", ""), df.attrs.get("lagging", [])
     df = df.sort_values("1개월", ascending=False).reset_index(drop=True)
 
     has_ma = "200일선 대비" in df and df["200일선 대비"].notna().any()
@@ -1001,6 +1022,9 @@ def render_section_sectors():
         st.metric("1개월 부진 섹터", bottom["섹터"], delta=f"{bottom['1개월']:+.2f}%")
     if missing:
         st.caption(f"⚠️ 일부 섹터 데이터를 받지 못했습니다: {', '.join(missing)} — 잠시 후 자동으로 다시 시도합니다")
+
+    if lagging:
+        st.caption(f"⚠️ 최신 종가가 없어 이전 날짜로 계산한 섹터: {', '.join(lagging)}")
 
     periods = [label for label, _ in SECTOR_PERIODS]
     cols = periods + (["200일선 대비"] if has_ma else [])
@@ -1034,7 +1058,7 @@ def render_section_sectors():
     )
     st.plotly_chart(fig, use_container_width=True, config={**PLOT_CONFIG, "staticPlot": True})
     st.caption("1개월 수익률 순으로 정렬 · 색 진하기는 같은 열 안에서 비교한 상대 강도 · "
-               "섹터 ETF(SPDR) 배당 조정 종가 기준")
+               f"섹터 ETF(SPDR) 배당 조정 종가 기준 · 기준일: {as_of}")
 
 
 # =========================

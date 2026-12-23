@@ -70,7 +70,8 @@ def _cached_index_history(ticker: str, period: str):
         df = _fetch_history_with_retry(source, period)
     if df.empty or df["Close"].dropna().empty:
         raise FetchError(ticker)
-    df = df[["Close"]].copy()
+    # 종가가 빈 행이 하나라도 섞이면 그 뒤 200거래일의 MA200이 비어, 오래전 값이 현재 값처럼 쓰인다
+    df = df[["Close"]].dropna()
     df["MA200"] = df["Close"].rolling(window=config.MA_WINDOW).mean()
     return df, source
 
@@ -358,6 +359,7 @@ def sector_returns(periods) -> pd.DataFrame:
     closes = fetch_multi_close(tickers, period="1y")
     longest = max(n for _, n in periods)
     rows = []
+    last_dates = {}
     for t in tickers:
         if closes.empty or t not in closes:
             continue
@@ -371,9 +373,14 @@ def sector_returns(periods) -> pd.DataFrame:
             ma = float(s.rolling(config.MA_WINDOW).mean().iloc[-1])
             row["200일선 대비"] = (float(s.iloc[-1]) / ma - 1) * 100
         rows.append(row)
+        last_dates[names[t]] = s.index[-1]
     out = pd.DataFrame(rows)
     loaded = set(out["티커"]) if not out.empty else set()
     out.attrs["missing"] = [names[t] for t in tickers if t not in loaded]
+    if last_dates:
+        latest = max(last_dates.values())
+        out.attrs["as_of"] = latest.strftime("%Y-%m-%d")
+        out.attrs["lagging"] = [f"{n}({d:%m-%d})" for n, d in last_dates.items() if d < latest]
     return out
 
 
