@@ -5,12 +5,22 @@ on:
     # 21:47 UTC = 미국 장 마감(16:00 ET) 직후, 한국시간 오전 6:47 (서머타임 기준)
     # 정각/10분 단위는 GitHub 혼잡으로 최대 1~2시간 지연되므로 홀수 분을 사용
     - cron: "47 21 * * 1-5"
+    # GitHub가 예약을 몇 시간씩 늦추거나 건너뛸 때가 많아 같은 날 몇 번 더 확인한다.
+    # 이미 판단한 거래일은 건너뛰므로 같은 알림이 두 번 가지 않는다.
+    - cron: "13 23 * * 1-5"
+    - cron: "37 0 * * 2-6"
+    - cron: "23 3 * * 2-6"
   workflow_dispatch:
     inputs:
       force_send:
         description: "이벤트가 없어도 현재 상태 메일 발송 (설정 테스트)"
         type: boolean
         default: false
+
+# 두 번이 겹치면 같은 알림이 두 번 갈 수 있어 차례로 실행한다
+concurrency:
+  group: ma200-alert
+  cancel-in-progress: false
 
 # actions: write — keepalive 단계가 이 워크플로를 API로 재활성화
 # issues: write  — 메일 키가 없을 때 이슈로 알림 (GitHub가 소유자 이메일로 전달)
@@ -57,7 +67,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .ma200-state.json
-          key: ma200-state-${{ github.run_id }}
+          key: ma200-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ma200-state-
 
       - name: Check MA200 and send alert
@@ -78,7 +88,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: .ma200-state.json
-          key: ma200-state-${{ github.run_id }}
+          key: ma200-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # GitHub는 저장소에 60일간 커밋이 없으면 예약 워크플로를 자동으로 끈다.
       # 매 실행 끝에 스스로를 다시 활성화해 비활성화 타이머를 리셋한다.
