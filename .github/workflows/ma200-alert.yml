@@ -52,9 +52,18 @@ jobs:
       - name: Install dependencies
         run: pip install --quiet yfinance "pandas>=2.0,<3.0" requests
 
+      # 지수별로 마지막에 판단한 거래일. 늦은 지수나 빠진 날을 다음 실행이 이어서 본다.
+      - name: Restore last judged dates
+        uses: actions/cache/restore@v5
+        with:
+          path: .ma200-state.json
+          key: ma200-state-${{ github.run_id }}
+          restore-keys: ma200-state-
+
       - name: Check MA200 and send alert
         run: python scripts/check_ma200.py
         env:
+          ALERT_STATE_PATH: .ma200-state.json
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
@@ -63,6 +72,13 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           FORCE_SEND: ${{ inputs.force_send }}
+
+      - name: Save last judged dates
+        if: hashFiles('.ma200-state.json') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: .ma200-state.json
+          key: ma200-state-${{ github.run_id }}
 
       # GitHub는 저장소에 60일간 커밋이 없으면 예약 워크플로를 자동으로 끈다.
       # 매 실행 끝에 스스로를 다시 활성화해 비활성화 타이머를 리셋한다.

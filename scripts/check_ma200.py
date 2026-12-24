@@ -12,6 +12,8 @@
     GitHub가 소유자 계정 이메일로 알림 메일을 보내므로 별도 키 없이 동작한다.
 
 기타 환경변수:
+  ALERT_STATE_PATH → 지수별로 마지막에 판단한 거래일을 적어 두는 파일. 데이터가 늦거나 실행이
+                     빠진 날이 있으면 다음 실행이 그날까지 이어서 판단한다. 없으면 당일만 본다.
   FORCE_SEND=true  → 이벤트가 없어도 현재 상태 메일 발송 (설정 테스트용)
   DRY_RUN=1        → 메일 대신 stdout 출력 (로컬 테스트용)
 """
@@ -42,6 +44,7 @@ INDICES = {
 MA_WINDOW = 200
 BAND_PCT = 1.0
 ALERT_LABEL = "ma200-alert"
+MAX_CATCH_UP = 5  # 밀린 거래일을 이만큼까지만 거슬러 판단한다
 
 DRY_RUN = os.getenv("DRY_RUN", "") == "1"
 FORCE_SEND = os.getenv("FORCE_SEND", "").lower() == "true"
@@ -76,12 +79,10 @@ def fetch_close_series(primary: str, fallback: str):
     return None, None
 
 
-def analyze(name: str, closes: pd.Series, source: str) -> dict:
-    ma = closes.rolling(MA_WINDOW).mean()
-    c_now = float(closes.iloc[-1])
-    c_prev = float(closes.iloc[-2])
-    m_now = float(ma.iloc[-1])
-    m_prev = float(ma.iloc[-2])
+def events_at(closes: pd.Series, ma: pd.Series, i: int) -> list:
+    """i번째 거래일에 생긴 이벤트. 바로 앞 거래일과 견준다."""
+    c_now, c_prev = float(closes.iloc[i]), float(closes.iloc[i - 1])
+    m_now, m_prev = float(ma.iloc[i]), float(ma.iloc[i - 1])
     gap_now = (c_now / m_now - 1) * 100
     gap_prev = (c_prev / m_prev - 1) * 100
 
@@ -92,6 +93,24 @@ def analyze(name: str, closes: pd.Series, source: str) -> dict:
         events.append("🟢 200일선 상향 돌파")
     if abs(gap_now) <= BAND_PCT and abs(gap_prev) > BAND_PCT:
         events.append(f"🟡 200일선 ±{BAND_PCT:.0f}% 근접 진입")
+    return events
+
+
+def analyze(name: str, closes: pd.Series, source: str, judged: str = "") -> dict:
+    """judged는 지난 실행이 판단한 마지막 거래일(YYYY-MM-DD). 그 뒤 거래일을 모두 본다."""
+    ma = closes.rolling(MA_WINDOW).mean()
+    c_now, m_now = float(closes.iloc[-1]), float(ma.iloc[-1])
+    gap_now = (c_now / m_now - 1) * 100
+
+    days = [str(d.date()) for d in closes.index]
+    missed = [i for i in range(len(days) - MAX_CATCH_UP, len(days) - 1) if judged and days[i] > judged]
+    events = []
+    for i in missed:
+        # 아이콘 다음에 날짜를 넣는다 — 제목은 첫 칸 뒤부터 쓴다
+        for e in events_at(closes, ma, i):
+            icon, text = e.split(" ", 1)
+            events.append(f"{icon} {days[i][5:]} {text}")
+    events += events_at(closes, ma, len(days) - 1)
 
     return {
         "name": name,
@@ -102,6 +121,17 @@ def analyze(name: str, closes: pd.Series, source: str) -> dict:
         "as_of": closes.index[-1].date(),
         "events": events,
     }
+
+
+def late(r: dict, results: list) -> bool:
+    """다른 지수보다 자료가 하루 이상 늦은 지수. 전날 이벤트를 오늘 일처럼 보이지 않게 한다."""
+    return r["as_of"] < max(x["as_of"] for x in results)
+
+
+def event_lines(r: dict, results: list) -> list:
+    if late(r, results):
+        return [f"자료 지연 ({r['as_of']} 기준)"]
+    return r["events"]
 
 
 def display_name(r: dict) -> str:
@@ -135,7 +165,8 @@ def ai_commentary(results: list) -> str:
         data = [
             {"지수": display_name(r), "종가": round(r["close"], 2), "200일선": round(r["ma200"], 2),
              "이격률_%": round(r["gap_pct"], 2), "기준일": str(r["as_of"]),
-             "이벤트": [e.split(" ", 1)[1] for e in r["events"]] or "없음"}
+             "이벤트": (f"자료가 늦어 판단하지 않음 ({r['as_of']} 기준)" if late(r, results)
+                      else [e.split(" ", 1)[1] for e in r["events"]] or "없음")}
             for r in results
         ]
         return gemini_generate(
@@ -175,7 +206,7 @@ def build_email(results: list, triggered: list, commentary: str = "") -> tuple:
 
     rows = []
     for r in results:
-        ev = "<br>".join(r["events"]) if r["events"] else "—"
+        ev = "<br>".join(event_lines(r, results)) or "—"
         rows.append(
             f"<tr>"
             f"<td style='padding:8px 12px;border-bottom:1px solid #e5e8ee'><b>{display_name(r)}</b></td>"
@@ -185,7 +216,7 @@ def build_email(results: list, triggered: list, commentary: str = "") -> tuple:
             f"<td style='padding:8px 12px;border-bottom:1px solid #e5e8ee'>{ev}</td>"
             f"</tr>"
         )
-    as_of = results[0]["as_of"] if results else ""
+    as_of = max((r["as_of"] for r in results), default="")
     html = f"""
     <div style="font-family:-apple-system,'Segoe UI','Malgun Gothic',sans-serif;max-width:640px">
       <h2 style="color:#0e131c">📊 3대 지수 200일선 체크 <span style="font-size:14px;color:#6b7280">(기준일 {as_of})</span></h2>
@@ -210,7 +241,7 @@ def build_email(results: list, triggered: list, commentary: str = "") -> tuple:
 
 
 def build_markdown(results: list, commentary: str = "") -> str:
-    as_of = results[0]["as_of"] if results else ""
+    as_of = max((r["as_of"] for r in results), default="")
     lines = [
         f"### 📊 3대 지수 200일선 체크 (기준일 {as_of})",
         "",
@@ -218,7 +249,7 @@ def build_markdown(results: list, commentary: str = "") -> str:
         "|---|---:|---:|---:|---|",
     ]
     for r in results:
-        ev = "<br>".join(r["events"]) if r["events"] else "—"
+        ev = "<br>".join(event_lines(r, results)) or "—"
         lines.append(
             f"| **{display_name(r)}** | {r['close']:,.2f} | {r['ma200']:,.2f} "
             f"| {r['gap_pct']:+.2f}% | {ev} |"
@@ -346,7 +377,25 @@ def send_email(subject: str, html: str, to_addr: str) -> None:
         print(f"Gmail SMTP로 발송 완료 → {to_addr}")
 
 
+def load_state() -> dict:
+    path = os.getenv("ALERT_STATE_PATH", "")
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        return {k: v for k, v in state.items() if isinstance(v, str)} if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    path = os.getenv("ALERT_STATE_PATH", "")
+    if path and not DRY_RUN:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+
+
 def main() -> None:
+    state = load_state()
     results = []
     failed = []
     for name, (primary, fallback) in INDICES.items():
@@ -354,7 +403,9 @@ def main() -> None:
         if closes is None:
             failed.append(name)
             continue
-        results.append(analyze(name, closes, source))
+        # 기록이 없는 지수는 바로 앞 거래일까지 판단한 것으로 보고 시작한다
+        judged = state.setdefault(name, str(closes.index[-2].date()))
+        results.append(analyze(name, closes, source, judged))
 
     if failed:
         print(f"::warning::데이터 조회 실패: {', '.join(failed)}")
@@ -384,6 +435,10 @@ def main() -> None:
         send_alert(results, triggered)
     else:
         print("모든 지수가 200일선에서 충분히 떨어져 있습니다 — 메일 없음.")
+
+    # 발송까지 끝난 뒤에 적는다. 늦은 지수는 그대로 두어 다음 실행이 이어서 판단한다.
+    state.update({r["name"]: str(r["as_of"]) for r in results if r not in stale})
+    save_state(state)
 
 
 if __name__ == "__main__":
