@@ -26,13 +26,14 @@ STALE_MAX = 3 * 3600
 SYSTEM = """너는 미국 증시 지표를 한국 개인투자자에게 쉽게 설명하는 시장 해설가다.
 규칙:
 - 주어진 JSON 데이터의 숫자만 근거로 쓴다. 데이터에 없는 뉴스, 사건, 원인, 전망은 지어내지 않는다.
+- 자료마다 기준일이 다르다. 오래됐거나 기준일이 없는 수치를 오늘 수치로 말하지 않는다. 수치에는 기준일을 붙인다.
 - 매수/매도 추천, 목표가, 향후 가격 예측을 하지 않는다.
 - '대시보드 규칙 판단'과 모순되는 평가를 하지 않는다.
 - '주의' 항목이 붙은 수치는 실제 시장 움직임으로 단정하지 말고, 언급한다면 그 주의 내용을 함께 밝힌다.
 - 한국어 존댓말 평서문(~입니다)으로 쓰고, 전문용어는 처음 나올 때 짧게 풀어쓴다.
 - 과장이나 감탄 없이 담담하고 간결하게, 매번 같은 형식으로 쓴다."""
 
-PROMPT = """아래는 오늘 대시보드 지표 스냅샷(JSON)입니다.
+PROMPT = """아래는 대시보드에서 받은 지표(JSON)입니다.
 
 {data}
 
@@ -55,16 +56,17 @@ _lock = threading.Lock()
 
 def _last_two(series: pd.Series):
     s = series.dropna()
-    if len(s) < 2:
+    if s.empty:
         return None, None
-    return float(s.iloc[-1]), float(s.iloc[-2])
+    return float(s.iloc[-1]), dfetch.previous_close(s)
 
 
 def _fred_entry(df: pd.DataFrame) -> dict:
     v = df["value"]
     entry = {"현재_%": round(float(v.iloc[-1]), 2), "기준일": df["date"].iloc[-1].strftime("%Y-%m-%d")}
-    if len(v) >= 6:
-        entry["5일변화_bp"] = round((float(v.iloc[-1]) - float(v.iloc[-6])) * 100)
+    change = risk._five_day_change_bp(v)
+    if change is not None:
+        entry["5일변화_bp"] = change
     return entry
 
 
@@ -83,14 +85,19 @@ def build_snapshot() -> dict:
         entry = {
             "기준일": df["Close"].dropna().index[-1].strftime("%Y-%m-%d"),
             "종가": round(last, 2),
-            "전일대비_%": round((last / prev - 1) * 100, 2),
         }
-        ma = df["MA200"].dropna()
-        if not ma.empty:
-            entry["200일선대비_%"] = round((last / float(ma.iloc[-1]) - 1) * 100, 2)
+        if prev is not None:
+            entry["전일대비_%"] = round((last / prev - 1) * 100, 2)
+        ma = dfetch.latest_ma(df)
+        if ma is not None:
+            entry["200일선대비_%"] = round((last / ma - 1) * 100, 2)
         source = df.attrs.get("source_ticker", ticker)
         if source != ticker:
             entry["주의"] = f"지수 조회 실패로 {source} ETF 데이터"
+        if df.index[-1].date() < dfetch.latest_session():
+            entry["주의"] = (entry.get("주의", "") + " 최근 거래일 종가가 없어 이전 자료입니다.").strip()
+        elif df.index[-1].date() > dfetch.latest_session():
+            entry["주의"] = (entry.get("주의", "") + " 장이 끝나기 전의 장중 값입니다.").strip()
         indices[name] = entry
     snap["3대 지수"] = indices
 
@@ -99,6 +106,7 @@ def build_snapshot() -> dict:
         snap["CNN 공포탐욕지수(0~100)"] = {
             "현재": round(fg["score"], 1),
             "등급": fg["rating"],
+            "기준 시각": fg.get("timestamp") or "미제공",
             "1주 전": fg.get("previous_1_week") and round(float(fg["previous_1_week"]), 1),
             "1개월 전": fg.get("previous_1_month") and round(float(fg["previous_1_month"]), 1),
         }
@@ -113,7 +121,9 @@ def build_snapshot() -> dict:
         last, prev = _last_two(df["Close"])
         if last is None:
             continue
-        vol[name] = {"현재": round(last, 2), "전일대비": round(last - prev, 2)}
+        vol[name] = {"현재": round(last, 2), "기준일": f"{df.index[-1]:%Y-%m-%d}"}
+        if prev is not None:
+            vol[name]["전일대비"] = round(last - prev, 2)
         signals[name] = interpret(last).headline
     snap["변동성 지수"] = vol
 
@@ -129,17 +139,16 @@ def build_snapshot() -> dict:
     if not y.empty and not h.empty:
         ys = risk.interpret_10y(y["value"])
         hs = risk.interpret_hy_spread(h["value"])
-        yc = (y["value"].iloc[-1] - y["value"].iloc[-6]) * 100 if len(y) >= 6 else 0
-        hc = (h["value"].iloc[-1] - h["value"].iloc[-6]) * 100 if len(h) >= 6 else 0
         signals["10년물 금리"] = ys.headline
         signals["하이일드 스프레드"] = hs.headline
-        signals["종합(금리+신용)"] = risk.combine(ys, hs, yc, hc).headline
+        signals["종합(금리+신용)"] = risk.combine_rates(y, h).headline
 
     commodities = {}
     for name, ticker in config.COMMODITIES_FX.items():
         info = dfetch.fetch_latest_price(ticker)
         if info:
-            entry = {"가격": round(info["price"], 2), "전일대비_%": round(info["change_pct"], 2)}
+            entry = {"가격": round(info["price"], 2), "전일대비_%": round(info["change_pct"], 2),
+                     "기준일": info["as_of"]}
             if ticker.endswith("=F") and abs(info["change_pct"]) >= FUTURES_ROLL_ALERT_PCT:
                 # 연속 선물은 만기 월물 교체 때 가격이 점프한다 — AI가 실제 급등락으로 해석하지 않게 알린다
                 entry["주의"] = "선물 월물 교체(롤오버) 영향일 수 있어 실제 시장 움직임보다 과장됐을 수 있음"
@@ -152,17 +161,21 @@ def build_snapshot() -> dict:
                        ("fed_funds", "실효 연방기금금리 EFFR(%)"), ("unemployment", "실업률(%)"),
                        ("sahm", "삼의 법칙(%p, 0.5 이상이면 침체 신호)")):
         if not m[key].empty:
-            macro[label] = round(float(m[key]["value"].iloc[-1]), 2)
-    if not m["fed_upper"].empty and not m["fed_lower"].empty:
-        macro["연준 기준금리 목표 범위(%)"] = (
-            f"{float(m['fed_lower']['value'].iloc[-1]):.2f}-{float(m['fed_upper']['value'].iloc[-1]):.2f}")
+            macro[label] = {"값": round(float(m[key]["value"].iloc[-1]), 2),
+                            "기준일": f"{m[key]['date'].iloc[-1]:%Y-%m-%d}"}
+            if key == "sahm" and m[key].attrs.get("calculated"):
+                macro[label]["출처"] = "실업률로 계산"
+    if dfetch.same_date(m["fed_upper"], m["fed_lower"]):
+        macro["연준 기준금리 목표 범위(%)"] = {
+            "값": f"{float(m['fed_lower']['value'].iloc[-1]):.2f}-{float(m['fed_upper']['value'].iloc[-1]):.2f}",
+            "기준일": f"{m['fed_upper']['date'].iloc[-1]:%Y-%m-%d}"}
     yoy = dfetch.cpi_yoy(m["cpi"])
     if not yoy.empty:
         macro["CPI 전년비(%, 헤드라인)"] = round(float(yoy.iloc[-1]), 2)
         macro["CPI 기준월"] = yoy.index[-1].strftime("%Y-%m")
     snap["경기·금리곡선"] = macro
     if not m["t10y2y"].empty and not m["t10y3m"].empty and not m["sahm"].empty:
-        cs = risk.interpret_yield_curve(m["t10y2y"]["value"], m["t10y3m"]["value"])
+        cs = risk.curve_from_frames(m["t10y2y"], m["t10y3m"])
         ss = risk.interpret_sahm(m["sahm"]["value"])
         signals["장단기 금리차"] = cs.headline
         signals["삼의 법칙"] = ss.headline
@@ -170,25 +183,28 @@ def build_snapshot() -> dict:
 
     sectors = dfetch.sector_returns((("1개월", 21),))
     if not sectors.empty:
-        ranked = sectors.sort_values("1개월", ascending=False)
+        ranked = sectors.dropna(subset=["1개월"]).sort_values("1개월", ascending=False)
         # 받아진 섹터가 적어도 상위·하위 목록이 겹치지 않게 하고, 하위는 가장 부진한 것부터
         k = min(3, len(ranked) // 2)
         fmt = lambda r: f"{r['섹터']}({r['티커']}) {r['1개월']:+.1f}%"
         entry = {
+            "기준일": sectors.attrs.get("as_of", "미제공"),
             "1개월 상위": [fmt(r) for _, r in ranked.head(k).iterrows()],
             "1개월 하위(부진한 순)": [fmt(r) for _, r in ranked.tail(k).iloc[::-1].iterrows()],
         }
         if "200일선 대비" in sectors:
             valid = sectors["200일선 대비"].dropna()
-            entry["200일선 위 섹터 수"] = f"{int((valid > 0).sum())}/{len(valid)}"
-        missing = sectors.attrs.get("missing", [])
+            if not valid.empty:
+                entry["200일선 위 섹터 수"] = f"{int((valid > 0).sum())}/{len(valid)}"
+        missing = sectors.attrs.get("missing", []) + sectors.attrs.get("lagging", [])
         if missing:
             entry["데이터 누락 섹터"] = missing
         snap[f"섹터(SPDR ETF {len(sectors)}개, 배당 조정)"] = entry
 
     if fg and "error" not in fg and fg.get("components"):
         snap["공포탐욕 구성지표(0~100)"] = {
-            config.FEAR_GREED_COMPONENTS[k]: round(v["score"]) for k, v in fg["components"].items()
+            config.FEAR_GREED_COMPONENTS[k]: {"점수": round(v["score"], 1), "기준 시각": v.get("timestamp") or "미제공"}
+            for k, v in fg["components"].items()
             if k in config.FEAR_GREED_COMPONENTS
         }
 
@@ -212,36 +228,39 @@ def _watch_points(snap: dict, y: pd.DataFrame, h: pd.DataFrame, m: dict, limit: 
     for name, e in snap.get("3대 지수", {}).items():
         gap = e.get("200일선대비_%")
         if gap is not None:
-            text = (f"{name}: 200일선 대비 {gap:+.2f}% — 0%가 되면 200일선 하향 이탈" if gap > 0
+            text = (f"{name}: 200일선 대비 {gap:+.2f}% — 0% 아래로 내려가면 200일선 하향 이탈" if gap >= 0
                     else f"{name}: 200일선 아래 {gap:+.2f}% — 0%를 넘으면 200일선 회복")
             cands.append((abs(gap) / 5, text))
     vol = snap.get("변동성 지수", {})
-    for name, levels, scale in (("VIX", (15, 20, 30, 40), 5), ("MOVE", (80, 110, 140), 20)):
+    for name, levels, scale in (("VIX", (*config.VIX_LEVELS.values(), 40), 5),
+                                ("MOVE", tuple(config.MOVE_LEVELS.values()), 20)):
         if name in vol:
             cur = vol[name]["현재"]
             lv, dist = _next_threshold(cur, levels)
             if lv is None:
-                cands.append((0, f"{name}: {cur:.2f} — 이미 최고 경계선 {levels[-1]} 초과 (극심한 스트레스)"))
+                cands.append((0, f"{name}: {cur:.2f} — 최고 경계선 {levels[-1]:g} 이상"))
             else:
                 cands.append((dist / scale, f"{name}: {cur:.2f} — 다음 경계선 {lv}까지 {dist:.1f}"))
     if not h.empty:
         v = float(h["value"].iloc[-1])
-        lv, dist = _next_threshold(v, (3.5, 5.0, 7.0))
-        if lv is None:
-            cands.append((0, f"하이일드 스프레드: {v:.2f}% — 이미 위험 경계 7% 초과"))
+        levels = config.HY_SPREAD_LEVELS
+        if v > levels["danger"]:
+            cands.append((0, f"하이일드 스프레드: {v:.2f}% — 위험 경계 {levels['danger']:g}% 초과"))
         else:
-            cands.append((dist / 0.75, f"하이일드 스프레드: {v:.2f}% — 다음 경계선 {lv}%까지 {dist:.2f}%p"))
-    if len(y) >= 6:
-        change = (float(y["value"].iloc[-1]) - float(y["value"].iloc[-6])) * 100
-        if abs(change) >= 30:
-            cands.append((0, f"10년물 금리: 5일 변동 {change:+.0f}bp — 이미 ±30bp 급변 기준 초과"))
+            lv = next(level for level in levels.values() if level >= v)
+            cands.append(((lv - v) / 0.75, f"하이일드 스프레드: {v:.2f}% — 경계선 {lv:g}%까지 {lv - v:.2f}%p"))
+    change = risk._five_day_change_bp(y["value"]) if not y.empty else None
+    if change is not None:
+        limit_bp = config.YIELD_5D_BP_THRESHOLD
+        if abs(change) >= limit_bp:
+            cands.append((0, f"10년물 금리: 5일 변동 {change:+.0f}bp — 변동 폭이 {limit_bp}bp 이상"))
         else:
-            cands.append(((30 - abs(change)) / 15, f"10년물 금리: 5일 변동 {change:+.0f}bp — ±30bp를 넘으면 급변 신호"))
+            cands.append(((limit_bp - abs(change)) / 15, f"10년물 금리: 5일 변동 {change:+.0f}bp — 변동 폭 {limit_bp}bp 이상이면 급변 신호"))
     for key, label in (("t10y2y", "10Y-2Y 금리차"), ("t10y3m", "10Y-3M 금리차")):
         if not m[key].empty:
             v = float(m[key]["value"].iloc[-1])
             text = (f"{label}: {v:+.2f}%p — 0 아래로 내려가면 역전" if v >= 0
-                    else f"{label}: {v:+.2f}%p — 이미 역전 상태, 0 위로 올라오면 역전 해소(과거 침체 시작 시점과 자주 겹침)")
+                    else f"{label}: {v:+.2f}%p — 역전 상태, 0 이상이면 역전 해소")
             cands.append((abs(v) / 0.5, text))
     if not m["sahm"].empty:
         v = float(m["sahm"]["value"].iloc[-1])
@@ -259,9 +278,12 @@ def _watch_points(snap: dict, y: pd.DataFrame, h: pd.DataFrame, m: dict, limit: 
 
 
 @st.cache_data(ttl=BRIEFING_TTL, show_spinner=False, max_entries=8)
-def _cached_briefing(snapshot_json: str, model: str, _api_key: str) -> str:
+def _cached_briefing(snapshot_json: str, model: str, _api_key: str) -> tuple:
     # _api_key: 밑줄로 시작하는 인자는 streamlit이 캐시 키 해시에서 제외한다
-    return gemini_client.generate(PROMPT.format(data=snapshot_json), _api_key, model, system=SYSTEM)
+    text = gemini_client.generate(PROMPT.format(data=snapshot_json), _api_key, model, system=SYSTEM)
+    if not text or not text.strip():
+        raise gemini_client.GeminiError("요약 내용이 비어 있습니다.", transient=True)
+    return time.time(), text
 
 
 def escape_markdown(text: str) -> str:
@@ -287,19 +309,20 @@ def get_briefing(api_key: str, model: str = "") -> dict:
             raise gemini_client.GeminiError(_fail["msg"], transient=_fail["transient"])
 
         snap = build_snapshot()
-        if not snap.get("3대 지수"):
+        latest = str(dfetch.latest_session())
+        if not any((item.get("기준일") or "") >= latest for item in snap.get("3대 지수", {}).values()):
             # 지표를 못 불러온 상태로 요약하면 틀린 내용이 좋은 요약을 덮어쓴다
             if has_recent:
                 return _result(stale=True)
             raise gemini_client.GeminiError("지표를 아직 불러오지 못해 요약을 건너뜁니다", transient=True)
 
         try:
-            text = _cached_briefing(json.dumps(snap, ensure_ascii=False, sort_keys=True), model, api_key)
+            created, text = _cached_briefing(json.dumps(snap, ensure_ascii=False, sort_keys=True, allow_nan=False), model, api_key)
         except gemini_client.GeminiError as e:
             _fail.update(until=now + FAIL_BACKOFF, msg=str(e), transient=e.transient)
             # 키·권한 문제는 옛 요약 뒤에 숨기지 않고 드러낸다
             if e.transient and has_recent:
                 return _result(stale=True)
             raise
-        _last.update(at=now, text=escape_markdown(text))
+        _last.update(at=created, text=escape_markdown(text))
         return _result(stale=False)

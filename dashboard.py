@@ -25,7 +25,7 @@ def _log_error(label: str) -> None:
 
 
 # 의존 순서 — 앞 모듈이 바뀌면 뒤 모듈도 다시 불러온다
-LOCAL_MODULES = ("config", "gemini_client", "data_fetch", "risk_interpreter", "ai_briefing")
+LOCAL_MODULES = ("config", "gemini_client", "market_dates", "data_fetch", "risk_interpreter", "ai_briefing")
 
 
 @st.cache_resource
@@ -254,6 +254,7 @@ def render_theme_css():
             box-shadow: var(--shadow-1);
             transition: background 0.15s ease;
         }
+        .stButton > button * { color: #ffffff !important; }  /* 안쪽 글자까지 희게 — 파란 단추에 검은 글씨로 나오던 것 */
         .stButton > button:hover {
             background: var(--brand-600);
             border-color: var(--brand-600);
@@ -454,6 +455,13 @@ def fallback_caption(df_or_info, original_ticker: str):
         st.caption(f"⚠️ 지수 조회 실패 — {source}(추종 ETF) 가격으로 대체 표시 중")
 
 
+def stock_date(day):
+    latest = dfetch.latest_session()
+    suffix = (" · 최근 거래일 종가가 아직 없습니다." if day.date() < latest
+              else " · 장중 값(지연 시세)" if day.date() > latest else "")
+    return f"기준일: {day:%Y-%m-%d}{suffix}"
+
+
 def index_card(name: str, ticker: str):
     df = dfetch.fetch_index_history(ticker)
     closes = df["Close"].dropna() if not df.empty else pd.Series(dtype=float)
@@ -462,19 +470,18 @@ def index_card(name: str, ticker: str):
         return
 
     last_close = float(closes.iloc[-1])
-    prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else last_close
-    change_pct = (last_close / prev_close - 1) * 100
+    prev_close = dfetch.previous_close(closes)
+    change_pct = (last_close / prev_close - 1) * 100 if prev_close else None
 
-    ma200 = df["MA200"].dropna()
-    ma_value = float(ma200.iloc[-1]) if not ma200.empty else None
+    ma_value = dfetch.latest_ma(df)
     vs_ma_pct = ((last_close / ma_value) - 1) * 100 if ma_value else None
 
     st.metric(
         label=name,
         value=f"{last_close:,.2f}",
-        delta=f"{change_pct:+.2f}%",
+        delta=f"{change_pct:+.2f}%" if change_pct is not None else None,
     )
-    st.caption(f"기준일: {closes.index[-1].strftime('%Y-%m-%d')}")
+    st.caption(stock_date(closes.index[-1]))
     fallback_caption(df, ticker)
     if vs_ma_pct is not None:
         color = "🟢" if vs_ma_pct >= 0 else "🔴"
@@ -540,16 +547,16 @@ def vol_card(name: str, ticker: str, levels: dict, interpret_fn):
         st.warning(f"{name}: 데이터 없음")
         return
     last = float(closes.iloc[-1])
-    prev = float(closes.iloc[-2]) if len(closes) >= 2 else last
+    prev = dfetch.previous_close(closes)
     sig = interpret_fn(last)
 
     st.metric(
         label=f"{sig.icon} {name}",
         value=f"{last:.2f}",
-        delta=f"{(last - prev):+.2f}",
+        delta=f"{(last - prev):+.2f}" if prev is not None else None,
         delta_color="inverse",
     )
-    st.caption(f"{sig.headline} · 기준일: {closes.index[-1].strftime('%Y-%m-%d')}")
+    st.caption(f"{sig.headline} · {stock_date(closes.index[-1])}")
 
     chart_df = df.tail(180).reset_index()
     fig = go.Figure()
@@ -613,7 +620,7 @@ def render_header():
     st.title("미국 시장 대시보드")
     hcol1, hcol2, hcol3 = st.columns([4, 1.2, 1])
     with hcol1:
-        st.caption(f"화면 표시 시각: {dfetch.now_kst_str()}  •  데이터는 최대 1시간 전 것 (기준일은 각 시장 현지 날짜)")
+        st.caption(f"화면 표시 시각: {dfetch.now_kst_str()}  •  조회 결과를 최대 1시간 재사용합니다. 자료 기준일은 지표마다 다릅니다.")
     with hcol2:
         new_dark = st.toggle(
             "🌙 다크 모드",
@@ -641,7 +648,7 @@ def render_section_indices():
     cols = st.columns(3)
     for col, (name, ticker) in zip(cols, config.INDICES.items()):
         with col:
-            index_card(name, ticker)
+            _safe_section(name, index_card, name, ticker)
 
 
 # =========================
@@ -659,7 +666,7 @@ def render_section_fear_greed():
                 use_container_width=True, config=PLOT_CONFIG,
             )
         with cgb:
-            st.markdown(f"**현재**: `{fg['score']:.1f}` ({rating_kor})")
+            st.markdown(f"**발표값**: `{fg['score']:.1f}` ({rating_kor})")
             if fg.get("previous_close") is not None:
                 st.markdown(f"- 전일: `{float(fg['previous_close']):.1f}`")
             if fg.get("previous_1_week") is not None:
@@ -669,13 +676,17 @@ def render_section_fear_greed():
             if fg.get("previous_1_year") is not None:
                 st.markdown(f"- 1년 전: `{float(fg['previous_1_year']):.1f}`")
             published = kst_time(fg.get("timestamp"))
-            if published:
-                st.caption(f"CNN 기준 시각: {published}")
-            st.caption("0–25 극단적 공포 / 25–45 공포 / 45–55 중립 / 55–75 탐욕 / 75–100 극단적 탐욕")
+            st.caption(f"CNN 기준 시각: {published or '확인할 수 없습니다.'}")
+            st.caption("25 미만은 극단적 공포, 25부터 공포, 45부터 중립, 55부터 탐욕, 75부터 극단적 탐욕입니다.")
         comps = fg.get("components") or {}
         if comps:
-            st.markdown("**구성 지표 7개** — 공포탐욕지수는 아래 지표를 평균한 값입니다 (0 극단적 공포 ↔ 100 극단적 탐욕)")
+            st.markdown(f"**구성 지표 {len(comps)}개** (0 극단적 공포 ↔ 100 극단적 탐욕)")
             st.markdown(fear_greed_components_html(comps), unsafe_allow_html=True)
+            dates = {}
+            for key, comp in comps.items():
+                dates.setdefault(kst_time(comp.get("timestamp")) or "기준 시각 미제공", []).append(config.FEAR_GREED_COMPONENTS[key])
+            for stamp, labels in dates.items():
+                st.caption(f"{'구성 지표' if len(dates) == 1 else ', '.join(labels)} · {stamp}")
     else:
         # 원문 오류(주소 포함 영어 메시지)는 서버 로그에만 남긴다
         # !a: Windows 콘솔(cp949)에서 못 찍는 글자가 섞여도 섹션이 깨지지 않게 한다
@@ -690,7 +701,7 @@ def kst_time(iso) -> str:
         if ts.tzinfo is None:
             return ""
         return ts.tz_convert("Asia/Seoul").strftime("%Y-%m-%d %H:%M KST")
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return ""
 
 
@@ -726,9 +737,9 @@ def render_section_volatility():
     section_title(3, "변동성 지수 — VIX (주식) · MOVE (채권)")
     vcols = st.columns(2)
     with vcols[0]:
-        vol_card("VIX", "^VIX", config.VIX_LEVELS, risk.interpret_vix)
+        _safe_section("VIX", vol_card, "VIX", "^VIX", config.VIX_LEVELS, risk.interpret_vix)
     with vcols[1]:
-        vol_card("MOVE", "^MOVE", config.MOVE_LEVELS, risk.interpret_move)
+        _safe_section("MOVE", vol_card, "MOVE", "^MOVE", config.MOVE_LEVELS, risk.interpret_move)
 
 
 # =========================
@@ -747,7 +758,7 @@ def render_section_bonds():
             latest_y = float(yield_df["value"].iloc[-1])
             prev_y = float(yield_df["value"].iloc[-2]) if len(yield_df) >= 2 else latest_y
             delta, _ = format_delta((latest_y - prev_y) * 100, "bp")
-            st.metric("10Y 금리", f"{latest_y:.2f}%", delta=delta, delta_color="off")
+            st.metric("10Y 금리", f"{latest_y:.2f}%", delta=delta if len(yield_df) >= 2 else None, delta_color="off")
             st.caption(f"기준일: {yield_df['date'].iloc[-1].strftime('%Y-%m-%d')}")
         else:
             st.metric("10Y 금리", "데이터 없음")
@@ -758,7 +769,7 @@ def render_section_bonds():
             latest_h = float(hy_df["value"].iloc[-1])
             prev_h = float(hy_df["value"].iloc[-2]) if len(hy_df) >= 2 else latest_h
             delta, flat = format_delta((latest_h - prev_h) * 100, "bp")
-            st.metric("HY 스프레드", f"{latest_h:.2f}%", delta=delta, delta_color="off" if flat else "inverse")
+            st.metric("HY 스프레드", f"{latest_h:.2f}%", delta=delta if len(hy_df) >= 2 else None, delta_color="off" if flat else "inverse")
             st.caption(f"기준일: {hy_df['date'].iloc[-1].strftime('%Y-%m-%d')}")
         else:
             st.metric("HY 스프레드", "데이터 없음")
@@ -766,7 +777,7 @@ def render_section_bonds():
 
     for i, (name, ticker) in enumerate(config.COMMODITIES_FX.items()):
         with slots[i + 2]:
-            commodity_metric(name, ticker)
+            _safe_section(name, commodity_metric, name, ticker)
 
 
 # =========================
@@ -800,7 +811,7 @@ def macro_metric(label: str, df: pd.DataFrame, unit: str, fred_key: str,
 
 def fed_target_metric(m: dict, fred_key: str):
     up, lo, eff = m["fed_upper"], m["fed_lower"], m["fed_funds"]
-    if up.empty or lo.empty:
+    if not dfetch.same_date(up, lo):
         macro_metric("실효 연방기금금리 (EFFR)", eff, "%", fred_key, note="1개월 변화")
         return
     upper, lower = float(up["value"].iloc[-1]), float(lo["value"].iloc[-1])
@@ -811,7 +822,7 @@ def fed_target_metric(m: dict, fred_key: str):
     st.metric("연준 기준금리 (목표 범위)", f"{lower:.2f}–{upper:.2f}%", delta=delta, delta_color="off")
     parts = [f"기준일: {pd.Timestamp(up['date'].iloc[-1]).strftime('%Y-%m-%d')}", "1개월 변화"]
     if not eff.empty:
-        parts.append(f"실효금리 {float(eff['value'].iloc[-1]):.2f}%")
+        parts.append(f"실효금리 {float(eff['value'].iloc[-1]):.2f}% ({eff['date'].iloc[-1]:%Y-%m-%d})")
     st.caption(" · ".join(parts))
 
 
@@ -839,7 +850,8 @@ def render_section_macro():
                      delta_color="inverse", note="전월 대비 변화")
     with row2[2]:
         macro_metric("삼의 법칙 (침체 지표)", m["sahm"], "%p", fred_key, delta_scale=1, delta_unit="%p",
-                     delta_color="inverse", note="0.5%p 이상이면 침체 신호")
+                     delta_color="inverse", note=("실업률로 계산 · " if m["sahm"].attrs.get("calculated") else "")
+                     + "0.5%p 이상이면 침체 신호")
 
     s2, s3 = m["t10y2y"], m["t10y3m"]
     if not s2.empty or not s3.empty:
@@ -878,9 +890,7 @@ def render_section_risk():
     hy_sig = risk.interpret_hy_spread(hy_df.get("value", no_data))
     combined = None
     if not yield_df.empty and not hy_df.empty:
-        yc = (yield_df["value"].iloc[-1] - yield_df["value"].iloc[-6]) * 100 if len(yield_df) >= 6 else 0
-        hc = (hy_df["value"].iloc[-1] - hy_df["value"].iloc[-6]) * 100 if len(hy_df) >= 6 else 0
-        combined = risk.combine(yield_sig, hy_sig, yc, hc)
+        combined = risk.combine_rates(yield_df, hy_df)
     else:
         st.info(fred_caption(fred_key))
 
@@ -897,25 +907,31 @@ def render_section_risk():
         st.markdown(f"#### {yield_sig.icon} 10Y 금리")
         st.markdown(f"**{yield_sig.headline}**")
         st.write(yield_sig.detail)
+        if not yield_df.empty:
+            st.caption(f"기준일: {yield_df['date'].iloc[-1]:%Y-%m-%d}")
         st.markdown(f"#### {hy_sig.icon} HY 스프레드")
         st.markdown(f"**{hy_sig.headline}**")
         st.write(hy_sig.detail)
+        if not hy_df.empty:
+            st.caption(f"기준일: {hy_df['date'].iloc[-1]:%Y-%m-%d}")
     with rcols[1]:
         if vix_sig:
             st.markdown(f"#### {vix_sig.icon} VIX (주식 변동성)")
             st.markdown(f"**{vix_sig.headline}**")
             st.write(vix_sig.detail)
+            st.caption(stock_date(vix_closes.index[-1]))
         else:
             st.caption("VIX 데이터 없음")
         if move_sig:
             st.markdown(f"#### {move_sig.icon} MOVE (채권 변동성)")
             st.markdown(f"**{move_sig.headline}**")
             st.write(move_sig.detail)
+            st.caption(stock_date(move_closes.index[-1]))
         else:
             st.caption("MOVE 데이터 없음")
 
     m = dfetch.fetch_macro(fred_key)
-    curve_sig = risk.interpret_yield_curve(m["t10y2y"].get("value", no_data), m["t10y3m"].get("value", no_data))
+    curve_sig = risk.curve_from_frames(m["t10y2y"], m["t10y3m"])
     sahm_sig = risk.interpret_sahm(m["sahm"].get("value", no_data))
     cycle = risk.combine_cycle(curve_sig, sahm_sig)
     ccols = st.columns(2)
@@ -923,10 +939,17 @@ def render_section_risk():
         st.markdown(f"#### {curve_sig.icon} 장단기 금리차")
         st.markdown(f"**{curve_sig.headline}**")
         st.write(curve_sig.detail)
+        dates = [f"{label} {m[key]['date'].iloc[-1]:%Y-%m-%d}"
+                 for key, label in (("t10y2y", "10Y-2Y"), ("t10y3m", "10Y-3M")) if not m[key].empty]
+        if dates:
+            st.caption("기준일: " + " · ".join(dates))
     with ccols[1]:
         st.markdown(f"#### {sahm_sig.icon} 삼의 법칙 (고용)")
         st.markdown(f"**{sahm_sig.headline}**")
         st.write(sahm_sig.detail)
+        if not m["sahm"].empty:
+            source = " · 실업률로 계산" if m["sahm"].attrs.get("calculated") else ""
+            st.caption(f"기준일: {m['sahm']['date'].iloc[-1]:%Y-%m-%d}{source}")
 
     st.markdown("---")
     jcols = st.columns(2)
@@ -944,45 +967,44 @@ def render_section_risk():
         st.write(cycle.detail)
 
     with st.expander("🧭 해석 임계치 가이드"):
-        st.markdown("""
+        st.markdown(f"""
 **10년물 금리 (5일 변동 기준)**
-- 🟢 ±30bp 이내: 안정
-- 🟠 -30bp 이하 급락: 경기 둔화 / 안전자산 쏠림
-- 🔴 +30bp 이상 급등: 주식 PER 압박, 성장주 매도 위험
+- 🟢 변동 폭이 {config.YIELD_5D_BP_THRESHOLD}bp 미만: 안정
+- 🟠 {config.YIELD_5D_BP_THRESHOLD}bp 이상 하락: 경기 둔화 / 안전자산 쏠림
+- 🔴 {config.YIELD_5D_BP_THRESHOLD}bp 이상 상승: 주식 PER 압박, 성장주 매도 위험
 
 **하이일드 스프레드 (절대 수준 기준, FRED BAMLH0A0HYM2)**
-- 🟢 < 3.5%: 위험선호 강함, 시장 안정
-- 🟡 3.5–5%: 정상 범위 (장기 평균 부근)
-- 🟠 5–7%: 신용 우려 확산
-- 🔴 > 7%: 신용 경색·침체 신호 (2008·2020 수준)
-- 🔴 5일간 +50bp 이상 급확대: 조기경보 (주식 하락 선행지표)
+- 🟢 {config.HY_SPREAD_LEVELS["safe"]:g}% 미만: 위험선호 강함, 시장 안정
+- 🟡 {config.HY_SPREAD_LEVELS["safe"]:g}% 이상 {config.HY_SPREAD_LEVELS["warning"]:g}% 이하: 정상 범위 (장기 평균 부근)
+- 🟠 {config.HY_SPREAD_LEVELS["warning"]:g}% 초과 {config.HY_SPREAD_LEVELS["danger"]:g}% 이하: 신용 우려 확산
+- 🔴 {config.HY_SPREAD_LEVELS["danger"]:g}% 초과: 신용 경색·침체 신호 (2008·2020 수준)
+- 🔴 5일간 {config.HY_SPREAD_5D_BP_THRESHOLD}bp 이상 확대: 조기경보 (주식 하락보다 먼저 나타날 때가 있음)
 
 **조합 신호**
-- 🔴 금리·스프레드 동시 급등: 긴축/스태그플레이션 위험
-- 🔴 금리 하락 + 스프레드 상승: 전형적 리세션 패턴
+- 🔴 같은 기간에 금리 급등 + 스프레드 확대: 긴축/스태그플레이션 위험
+- 🔴 같은 기간에 금리 급락 + 스프레드 확대: 침체기에 자주 보이는 모습
 
 **VIX (S&P 500 옵션 내재변동성, 절대 수준)**
-- 🟢 < 15: 매우 낮음 (안일 — 역설적으로 변곡점 주의)
-- 🟡 15–20: 정상 (장기 평균 부근)
-- 🟠 20–30: 경계 (헤지 비용 상승, 우려 형성)
-- 🔴 30–40: 공포
-- 🔴 40+: 패닉 (2008·2020 위기 수준)
+- 🟢 {config.VIX_LEVELS["safe"]:g} 미만: 매우 낮음 (방심 — 분위기가 바뀌는 때 주의)
+- 🟡 {config.VIX_LEVELS["safe"]:g} 이상 {config.VIX_LEVELS["warning"]:g} 미만: 정상 (장기 평균 부근)
+- 🟠 {config.VIX_LEVELS["warning"]:g} 이상 {config.VIX_LEVELS["danger"]:g} 미만: 경계 (하락에 대비하는 비용 상승)
+- 🔴 {config.VIX_LEVELS["danger"]:g} 이상: 공포 · 40 이상: 패닉 (2008·2020 위기 수준)
 
 **MOVE (미 국채 옵션 내재변동성, 절대 수준)**
-- 🟢 < 80: 채권시장 안정
-- 🟡 80–110: 정상
-- 🟠 110–140: 경계 (통화정책 불확실성·인플레이션 우려)
-- 🔴 140+: 채권시장 스트레스 (2022–2023 SVB 사태급)
+- 🟢 {config.MOVE_LEVELS["safe"]:g} 미만: 채권시장 안정
+- 🟡 {config.MOVE_LEVELS["safe"]:g} 이상 {config.MOVE_LEVELS["warning"]:g} 미만: 정상
+- 🟠 {config.MOVE_LEVELS["warning"]:g} 이상 {config.MOVE_LEVELS["danger"]:g} 미만: 경계 (통화정책 불확실성·물가 우려)
+- 🔴 {config.MOVE_LEVELS["danger"]:g} 이상: 채권시장 스트레스 (2022–2023 SVB 사태급)
 
 **장단기 금리차 (10Y-2Y, 10Y-3M)**
 - 🟢 둘 다 양수: 정상 (우상향 곡선)
 - 🟠 하나라도 음수: 역전 — 과거 침체에 약 6–24개월 선행 (2022–2024년 역전 뒤엔 침체 없음)
-- 🟠 둘 중 하나라도 최근 1년 내 한 달 이상 역전됐다가 양수로 복귀: 역전 해소 직후 — 과거 침체가 자주 시작된 시점
+- 🟠 지금은 음수가 아니지만 최근 1년 안에 20일 이상 음수였음: 과거 침체가 자주 시작된 시점
 
 **삼의 법칙 (실업률 3개월 평균 − 직전 12개월 동안의 3개월 평균 최저치)**
-- 🟢 < 0.3%p: 안정
-- 🟠 0.3–0.5%p: 상승 중
-- 🔴 ≥ 0.5%p: 침체 신호 발동
+- 🟢 {config.SAHM_LEVELS["watch"]:g}%p 미만
+- 🟠 {config.SAHM_LEVELS["watch"]:g}%p 이상 {config.SAHM_LEVELS["danger"]:g}%p 미만
+- 🔴 {config.SAHM_LEVELS["danger"]:g}%p 이상이면 침체 신호입니다.
 """)
 
 
@@ -1014,17 +1036,19 @@ def render_section_sectors():
             st.caption("🟢 상승이 넓게 퍼짐 (건강)" if ratio >= 0.7
                        else "🟡 혼조 — 일부 섹터만 강세" if ratio >= 0.4
                        else "🔴 약세가 넓게 퍼짐")
-    with kcols[1]:
-        top = df.iloc[0]
-        st.metric("1개월 주도 섹터", top["섹터"], delta=f"{top['1개월']:+.2f}%")
-    with kcols[2]:
-        bottom = df.iloc[-1]
-        st.metric("1개월 부진 섹터", bottom["섹터"], delta=f"{bottom['1개월']:+.2f}%")
+    ranked = df.dropna(subset=["1개월"])
+    if len(ranked) >= 2:
+        with kcols[1]:
+            top = ranked.iloc[0]
+            st.metric("1개월 주도 섹터", top["섹터"], delta=f"{top['1개월']:+.2f}%")
+        with kcols[2]:
+            bottom = ranked.iloc[-1]
+            st.metric("1개월 부진 섹터", bottom["섹터"], delta=f"{bottom['1개월']:+.2f}%")
     if missing:
         st.caption(f"⚠️ 일부 섹터 데이터를 받지 못했습니다: {', '.join(missing)} — 잠시 후 자동으로 다시 시도합니다")
 
     if lagging:
-        st.caption(f"⚠️ 최신 종가가 없어 이전 날짜로 계산한 섹터: {', '.join(lagging)}")
+        st.caption(f"기준일 종가가 없어 제외한 섹터: {', '.join(lagging)}")
 
     periods = [label for label, _ in SECTOR_PERIODS]
     cols = periods + (["200일선 대비"] if has_ma else [])
@@ -1058,7 +1082,8 @@ def render_section_sectors():
     )
     st.plotly_chart(fig, use_container_width=True, config={**PLOT_CONFIG, "staticPlot": True})
     st.caption("1개월 수익률 순으로 정렬 · 색 진하기는 같은 열 안에서 비교한 상대 강도 · "
-               f"섹터 ETF(SPDR) 배당 조정 종가 기준 · 기준일: {as_of}")
+               f"섹터 ETF(SPDR) 배당 조정 종가 기준 · {stock_date(pd.Timestamp(as_of))}")
+    st.caption("1일·1주·1개월·3개월은 각각 1·5·21·63거래일 전과 비교합니다. 빈칸은 비교 자료가 없습니다.")
 
 
 # =========================
@@ -1075,25 +1100,23 @@ def render_picker_chart(group: dict, default_idx: int = 0, key_prefix: str = "")
             key=f"{key_prefix}_radio",
         )
         ticker = group[choice]
-        info = dfetch.fetch_latest_price(ticker)
-        if info:
-            st.metric(
-                label=f"{choice}",
-                value=f"${info['price']:,.2f}",
-                delta=f"{info['change_pct']:+.2f}%",
-            )
-            st.caption(f"기준일: {info['as_of']}")
-            fallback_caption(info, ticker)
-
-    with cols[1]:
         df = dfetch.fetch_index_history(ticker, period="2y")
         closes = df["Close"].dropna() if not df.empty else pd.Series(dtype=float)
+        if not closes.empty:
+            prev = dfetch.previous_close(closes)
+            last_close = float(closes.iloc[-1])
+            st.metric(
+                label=f"{choice}",
+                value=f"${last_close:,.2f}",
+                delta=f"{(last_close / prev - 1) * 100:+.2f}%" if prev else None,
+            )
+            st.caption(stock_date(closes.index[-1]))
+
+    with cols[1]:
         if closes.empty:
             st.warning("데이터 없음")
             return
-        last_close = float(closes.iloc[-1])
-        ma200 = df["MA200"].dropna()
-        ma_value = float(ma200.iloc[-1]) if not ma200.empty else None
+        ma_value = dfetch.latest_ma(df)
         vs_ma_pct = ((last_close / ma_value) - 1) * 100 if ma_value else None
 
         if vs_ma_pct is not None:
@@ -1156,11 +1179,11 @@ def render_ai_briefing():
     api_key = config.get_gemini_api_key()
     if not api_key:
         return
-    section_title("AI", "오늘의 AI 시장 브리핑")
+    section_title("AI", "AI 시장 브리핑")
     brief = None
     with st.container(border=True):
         try:
-            with st.spinner("Gemini가 오늘 지표를 요약하는 중…"):
+            with st.spinner("Gemini가 지표를 요약하는 중…"):
                 brief = ai_briefing.get_briefing(api_key, config.get_gemini_model())
             st.markdown(brief["text"])
         except Exception as e:
@@ -1179,7 +1202,7 @@ def render_ai_briefing():
         age = "방금" if mins < 1 else (f"{mins}분 전" if mins < 60 else f"{mins // 60}시간 {mins % 60}분 전")
         if brief["stale"]:
             st.caption(f"⚠️ 최신 요약을 만들지 못해 {age}에 만든 이전 요약을 보여주고 있습니다.")
-        st.caption(f"Gemini가 이 페이지의 지표만 보고 작성한 요약입니다. 틀릴 수 있으며 투자 권유가 아닙니다 · {age} 생성 · 최대 15분 간격 갱신")
+        st.caption(f"Gemini가 이 페이지의 지표로 작성한 요약입니다. 틀릴 수 있으며 투자 권유가 아닙니다 · {age} 생성 · 새 요약은 15분 이상 간격으로 요청합니다.")
     st.divider()
 
 

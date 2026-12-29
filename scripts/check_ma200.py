@@ -27,7 +27,8 @@ import re
 import smtplib
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime
+from math import isfinite
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -37,6 +38,7 @@ import yfinance as yf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gemini_client import GeminiError, generate as gemini_generate  # noqa: E402
+from market_dates import NY, daily_values, is_session, latest_session, previous_session  # noqa: E402
 
 INDICES = {
     "S&P 500": ("^GSPC", "SPY"),
@@ -46,33 +48,23 @@ INDICES = {
 MA_WINDOW = 200
 BAND_PCT = 1.0
 ALERT_LABEL = "ma200-alert"
-MAX_CATCH_UP = 5  # 밀린 거래일을 이만큼까지만 거슬러 판단한다
 
 DRY_RUN = os.getenv("DRY_RUN", "") == "1"
 FORCE_SEND = os.getenv("FORCE_SEND", "").lower() == "true"
 
 
 def us_eastern_now():
-    # 미 동부 시각 (DST 정확도를 위해 zoneinfo 우선, 실패 시 UTC-5 근사)
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        return datetime.now(timezone.utc) - timedelta(hours=5)
+    return datetime.now(NY)
 
 
 def latest_session_date():
-    """장 마감(16시)이 지난 마지막 평일. 예약 실행이 다음 날 장중까지 밀려도 전날 장으로 본다."""
-    day = (us_eastern_now() - timedelta(hours=16)).date()
-    while day.weekday() > 4:
-        day -= timedelta(days=1)
-    return day
+    """뉴욕 정규장 또는 조기 폐장이 끝난 마지막 거래일."""
+    return latest_session(us_eastern_now())
 
 
 def completed(closes: pd.Series) -> pd.Series:
     """아직 마감하지 않은 날의 값은 종가가 아니므로 뺀다."""
-    session = latest_session_date()
-    return closes[[d.date() <= session for d in closes.index]]
+    return daily_values(closes, session=latest_session_date())
 
 
 def fetch_close_series(primary: str, fallback: str):
@@ -81,7 +73,7 @@ def fetch_close_series(primary: str, fallback: str):
             try:
                 df = yf.Ticker(ticker).history(period="2y", auto_adjust=False)
                 closes = completed(df["Close"].dropna())
-                if len(closes) >= MA_WINDOW + 2:
+                if len(closes) >= MA_WINDOW + 1:
                     return closes, ticker
             except Exception:
                 pass
@@ -92,10 +84,14 @@ def fetch_close_series(primary: str, fallback: str):
 
 def events_at(closes: pd.Series, ma: pd.Series, i: int) -> list:
     """i번째 거래일에 생긴 이벤트. 바로 앞 거래일과 견준다."""
+    if i < 1:
+        return []
     c_now, c_prev = float(closes.iloc[i]), float(closes.iloc[i - 1])
     m_now, m_prev = float(ma.iloc[i]), float(ma.iloc[i - 1])
-    gap_now = (c_now / m_now - 1) * 100
-    gap_prev = (c_prev / m_prev - 1) * 100
+    if not all(isfinite(x) and x > 0 for x in (c_now, c_prev, m_now, m_prev)):
+        return []
+    gap_now = round((c_now - m_now) / m_now * 100, 10)
+    gap_prev = round((c_prev - m_prev) / m_prev * 100, 10)
 
     events = []
     if c_prev >= m_prev and c_now < m_now:
@@ -109,20 +105,31 @@ def events_at(closes: pd.Series, ma: pd.Series, i: int) -> list:
 
 def analyze(name: str, closes: pd.Series, source: str, judged: str = "") -> dict:
     """judged는 지난 실행이 판단한 마지막 거래일(YYYY-MM-DD). 그 뒤 거래일만 본다."""
+    if len(closes) < MA_WINDOW + 1:
+        raise ValueError("두 거래일의 이동평균을 계산할 종가가 부족합니다.")
     ma = closes.rolling(MA_WINDOW).mean()
     c_now, m_now = float(closes.iloc[-1]), float(ma.iloc[-1])
     gap_now = (c_now / m_now - 1) * 100
 
     days, session = [str(d.date()) for d in closes.index], str(latest_session_date())
-    events = []
-    for i in range(len(days) - MAX_CATCH_UP, len(days)):
+    events, event_ids = [], []
+    # 첫 실행은 마지막 거래일만, 이후에는 두 이동평균을 계산할 수 있는 모든 미처리 날짜를 본다.
+    start = len(days) - 1 if not judged else max(MA_WINDOW, closes.index.searchsorted(pd.Timestamp(judged), side="right"))
+    if (FORCE_SEND or DRY_RUN) and start == len(days):
+        start -= 1
+    # 하루가 비었다고 알림을 멈추지 않는다. 달력에 없는 임시 휴장일 수도 있어 바로 앞에 있는 종가와 비교한다.
+    for j in range(start, len(days)):
+        if closes.index[j - 1].date() != previous_session(closes.index[j].date()):
+            print(f"::warning::{name} {days[j]} 직전 거래일 종가가 없어 {days[j - 1]} 종가와 비교합니다.")
+    for i in range(start, len(days)):
         # 이미 판단한 거래일은 다시 알리지 않는다. 시험 발송은 마지막 날 상태를 그대로 보여 준다
         if days[i] <= judged and not (i == len(days) - 1 and (FORCE_SEND or DRY_RUN)):
             continue
         for e in events_at(closes, ma, i):
+            event_ids.append(f"{name}|{days[i]}|{e}")
             # 방금 끝난 장의 일이 아니면 아이콘 다음에 날짜를 넣는다 — 제목은 첫 칸 뒤부터 쓴다
             icon, text = e.split(" ", 1)
-            events.append(e if days[i] == session else f"{icon} {days[i][5:]} {text}")
+            events.append(e if days[i] == session else f"{icon} {days[i]} {text}")
 
     return {
         "name": name,
@@ -132,6 +139,7 @@ def analyze(name: str, closes: pd.Series, source: str, judged: str = "") -> dict
         "gap_pct": gap_now,
         "as_of": closes.index[-1].date(),
         "events": events,
+        "event_ids": event_ids,
     }
 
 
@@ -141,7 +149,8 @@ def late(r: dict, results: list) -> bool:
 
 
 def event_lines(r: dict, results: list) -> list:
-    return r["events"] or ([f"자료 지연 ({r['as_of']} 기준)"] if late(r, results) else [])
+    delayed = late(r, results) or r["as_of"] < latest_session_date()
+    return r["events"] + ([f"자료 지연 ({r['as_of']} 기준)"] if delayed else [])
 
 
 def display_name(r: dict) -> str:
@@ -287,10 +296,21 @@ def already_sent(api: str, headers: dict, title: str, body: str) -> bool:
     try:
         r = requests.get(f"{api}/issues", headers=headers, timeout=20,
                          params={"labels": ALERT_LABEL, "state": "all", "per_page": 20})
-        return r.status_code == 200 and any(
-            i.get("title") == title and (i.get("body") or "").startswith(head) for i in r.json())
+        if r.status_code != 200:
+            raise ValueError("이슈 조회 실패")
+        issues = r.json()
+        if not isinstance(issues, list):
+            raise ValueError("이슈 목록이 아닙니다.")
+        marker = next((line for line in body.splitlines() if line.startswith("<!-- ma200:")), "")
+        for issue in issues:
+            old = issue.get("body") or ""
+            if marker and marker in old:
+                return True
+            if issue.get("title") == title and old.startswith(head):
+                return True
+        return False
     except (requests.RequestException, ValueError):
-        return False  # 확인하지 못하면 보낸다. 빠지는 것보다 두 번이 낫다
+        sys.exit("이전 이슈를 확인하지 못했습니다. 다음 실행에서 다시 시도합니다.")
 
 
 def create_github_issue(title: str, body: str) -> None:
@@ -343,7 +363,7 @@ def write_step_summary(markdown: str) -> None:
 
 
 def send_alert(results: list, triggered: list) -> None:
-    commentary = ai_commentary(results)
+    commentary = "" if DRY_RUN else ai_commentary(results)
     subject, html = build_email(results, triggered, commentary)
     markdown = build_markdown(results, commentary)
 
@@ -355,13 +375,18 @@ def send_alert(results: list, triggered: list) -> None:
 
     write_step_summary(markdown)
 
+    # 늦은 지수가 따라오거나 재시도가 다음 날로 넘어가도 실제 이벤트 날짜는 같다.
+    ids = sorted(event for row in triggered for event in row.get("event_ids", []))
+    same_as = "\n".join(ids) or f"{subject}|{max(str(r['as_of']) for r in results)}"
+    if ids and not FORCE_SEND:
+        markdown += f"\n\n<!-- ma200:{hashlib.sha256(same_as.encode()).hexdigest()} -->"
+
     to_addr = os.getenv("ALERT_EMAIL_TO", "")
     has_email_sender = bool(os.getenv("RESEND_API_KEY")) or bool(
         os.getenv("SMTP_USER") and os.getenv("SMTP_PASS"))
 
     if to_addr and has_email_sender:
-        as_of = max(str(r["as_of"]) for r in results)
-        send_email(subject, html, to_addr, "" if FORCE_SEND else f"{subject}|{as_of}")
+        send_email(subject, html, to_addr, "" if FORCE_SEND else same_as)
     elif os.getenv("GITHUB_TOKEN") and os.getenv("GITHUB_REPOSITORY"):
         create_github_issue(subject, markdown)
     else:
@@ -389,10 +414,11 @@ def send_email(subject: str, html: str, to_addr: str, same_as: str = "") -> None
             },
             timeout=20,
         )
-        if r.status_code == 409 and same_as:
+        # 같은 키로 하루 안에 이미 보냈는데 AI 해설 문장만 달라졌을 때 이 오류가 온다. 다시 보내지 않는다.
+        if r.status_code == 409 and same_as and "invalid_idempotent_request" in r.text:
             print("같은 메일을 이미 보냈습니다 — 다시 보내지 않음.")
             return
-        if r.status_code >= 300:
+        if not 200 <= r.status_code < 300:
             print(f"::error::Resend 발송 실패 ({r.status_code}): {r.text}")
             sys.exit(1)
         print(f"Resend로 발송 완료 → {to_addr}")
@@ -404,7 +430,8 @@ def send_email(subject: str, html: str, to_addr: str, same_as: str = "") -> None
         msg.attach(MIMEText(html, "html", "utf-8"))
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
             server.login(smtp_user, smtp_pass)
-            server.sendmail(smtp_user, [to_addr], msg.as_string())
+            if server.sendmail(smtp_user, [to_addr], msg.as_string()):
+                sys.exit("메일 수신이 거절됐습니다. 다음 실행에서 다시 시도합니다.")
         print(f"Gmail SMTP로 발송 완료 → {to_addr}")
 
 
@@ -413,7 +440,19 @@ def load_state() -> dict:
     try:
         with open(path, encoding="utf-8") as f:
             state = json.load(f)
-        return {k: v for k, v in state.items() if isinstance(v, str)} if isinstance(state, dict) else {}
+        valid = {}
+        session = latest_session_date()
+        if isinstance(state, dict):
+            for name, value in state.items():
+                if name not in INDICES or not isinstance(value, str):
+                    continue
+                try:
+                    day = date.fromisoformat(value)
+                except ValueError:
+                    continue
+                if str(day) == value and day <= session and is_session(day):
+                    valid[name] = value
+        return valid
     except (OSError, ValueError):
         return {}
 
@@ -421,13 +460,21 @@ def load_state() -> dict:
 def save_state(state: dict) -> None:
     path = os.getenv("ALERT_STATE_PATH", "")
     if path and not DRY_RUN:
-        with open(path, "w", encoding="utf-8") as f:
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
+        os.replace(temp, path)
 
 
 def main() -> None:
     state = load_state()
     session = str(latest_session_date())
+    # 첫 실행에서 전송이 실패해도 다음 날 다시 확인할 수 있도록 시작점만 먼저 남긴다.
+    if any(name not in state for name in INDICES):
+        baseline = str(previous_session(date.fromisoformat(session)))
+        for name in INDICES:
+            state.setdefault(name, baseline)
+        save_state(state)
     results = []
     failed = []
     for name, (primary, fallback) in INDICES.items():
@@ -435,11 +482,15 @@ def main() -> None:
         if closes is None:
             failed.append(name)
             continue
-        # 기록이 없으면 방금 끝난 장만 본다. 자료가 그 전 날까지뿐이면(휴장일이거나 늦음) 지난 일을
-        # 새 소식처럼 알리지 않도록 거기까지 판단한 것으로 친다
+        # 기록이 없으면 방금 끝난 장부터 본다. 늦게 도착한 이전 종가는 새 소식으로 알리지 않는다.
         as_of = str(closes.index[-1].date())
-        judged = state.get(name) or (str(closes.index[-2].date()) if as_of >= session else as_of)
-        results.append(analyze(name, closes, source, judged))
+        judged = state[name]
+        try:
+            results.append(analyze(name, closes, source, judged))
+        except ValueError as exc:
+            print(f"::warning::{name} 판단 보류 — {exc}")
+            failed.append(name)
+            continue
         state[name] = max(judged, as_of)
 
     if failed:

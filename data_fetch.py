@@ -9,6 +9,7 @@ import streamlit as st
 import yfinance as yf
 
 import config
+from market_dates import daily_values, latest_session, open_session, previous_session
 
 CACHE_TTL = 3600
 # 실패는 캐시하지 않는다. 대신 아래 시간 동안만 재시도를 보류해 요청 폭주를 막는다.
@@ -41,11 +42,18 @@ _fail_memo: dict = {}
 
 
 def _failed_recently(key) -> bool:
-    return time.time() - _fail_memo.get(key, 0) < FAIL_RETRY_AFTER
+    then = _fail_memo.get(key)
+    return then is not None and time.time() - then < FAIL_RETRY_AFTER
 
 
 def _mark_failed(key) -> None:
-    _fail_memo[key] = time.time()
+    now = time.time()
+    # 거래일이 바뀌면 이전 키는 다시 조회되지 않는다. 만료된 부분 자료도 함께 비운다.
+    for old, then in _fail_memo.copy().items():
+        if old != key and now - then >= FAIL_RETRY_AFTER:
+            _fail_memo.pop(old, None)
+            _partial_memo.pop(old, None)
+    _fail_memo[key] = now
 
 
 def _fetch_history_with_retry(ticker: str, period: str, retries: int = 3) -> pd.DataFrame:
@@ -62,46 +70,74 @@ def _fetch_history_with_retry(ticker: str, period: str, retries: int = 3) -> pd.
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def _cached_index_history(ticker: str, period: str):
+def _cached_index_history(ticker: str, period: str, session):
     df = _fetch_history_with_retry(ticker, period)
-    source = ticker
-    if (df.empty or df["Close"].dropna().empty) and ticker in FALLBACK_TICKERS:
-        source = FALLBACK_TICKERS[ticker]
-        df = _fetch_history_with_retry(source, period)
-    if df.empty or df["Close"].dropna().empty:
+    if df.empty or "Close" not in df:
         raise FetchError(ticker)
-    # 종가가 빈 행이 하나라도 섞이면 그 뒤 200거래일의 MA200이 비어, 오래전 값이 현재 값처럼 쓰인다
-    df = df[["Close"]].dropna()
-    df["MA200"] = df["Close"].rolling(window=config.MA_WINDOW).mean()
-    return df, source
+    # 장이 열려 있으면 오늘의 장중 값도 마지막 줄로 보여 준다. 200일선은 끝난 거래일만으로 계산한다.
+    df = daily_values(df["Close"], session=open_session() or session).to_frame("Close")
+    if df.empty:
+        raise FetchError(ticker)
+    done = df["Close"][[d.date() <= session for d in df.index]]
+    df["MA200"] = done.rolling(window=config.MA_WINDOW).mean().reindex(df.index)
+    if 0 < len(done) < len(df):
+        df.loc[df.index[-1], "MA200"] = df["MA200"].iloc[len(done) - 1]
+    if df.index[-1].date() < session:
+        df.attrs["source_ticker"] = ticker
+        raise PartialFetch(df, [ticker])
+    return df, ticker
 
 
 def fetch_index_history(ticker: str, period: str = "2y") -> pd.DataFrame:
-    key = ("hist", ticker, period)
-    if _failed_recently(key):
-        return pd.DataFrame()
-    try:
-        df, source = _cached_index_history(ticker, period)
-    except FetchError:
-        _mark_failed(key)
-        return pd.DataFrame()
-    except Exception:
-        _mark_failed(key)
-        return pd.DataFrame()
-    df.attrs["source_ticker"] = source
-    return df
+    # 대체 ETF의 성공을 지수 자체의 성공으로 1시간 저장하지 않는다.
+    session = latest_session()
+    for symbol in (ticker, FALLBACK_TICKERS.get(ticker)):
+        key = ("hist", symbol, period, session)
+        if not symbol:
+            break
+        if _failed_recently(key):
+            partial = _partial_memo.get(key)
+            if partial is not None:
+                return partial
+            continue
+        try:
+            df, source = _cached_index_history(symbol, period, session)
+            _partial_memo.pop(key, None)
+            df.attrs["source_ticker"] = source
+            return df
+        except PartialFetch as e:
+            _partial_memo[key] = e.partial
+            _mark_failed(key)
+            return e.partial
+        except Exception:
+            _partial_memo.pop(key, None)
+            _mark_failed(key)
+    return pd.DataFrame()
+
+
+def previous_close(closes):
+    """직전 거래일이 빠졌으면 여러 날의 변화를 하루 변화로 표시하지 않는다."""
+    if len(closes) < 2 or closes.index[-2].date() != previous_session(closes.index[-1].date()):
+        return None
+    prev = float(closes.iloc[-2])
+    return prev if prev > 0 else None
+
+
+def latest_ma(df):
+    if df.empty or "MA200" not in df:
+        return None
+    value = df["MA200"].iloc[-1]
+    return float(value) if pd.notna(value) and 0 < value < float("inf") else None
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def _cached_latest_price(ticker: str) -> dict:
     df = _fetch_history_with_retry(ticker, "5d")
-    source = ticker
-    closes = df["Close"].dropna() if not df.empty else pd.Series(dtype=float)
-    if len(closes) < 2 and ticker in FALLBACK_TICKERS:
-        source = FALLBACK_TICKERS[ticker]
-        df = _fetch_history_with_retry(source, "5d")
-        closes = df["Close"].dropna() if not df.empty else pd.Series(dtype=float)
-    if len(closes) < 2:
+    if "Close" not in df:
+        raise FetchError(ticker)
+    closes = daily_values(df["Close"], us_stock=ticker not in config.COMMODITIES_FX.values(),
+                          positive=not ticker.endswith("=F"))
+    if len(closes) < 2 or closes.iloc[-2] <= 0:
         raise FetchError(ticker)
     last = closes.iloc[-1]
     prev = closes.iloc[-2]
@@ -110,19 +146,35 @@ def _cached_latest_price(ticker: str) -> dict:
         "prev_close": float(prev),
         "change_pct": float((last / prev - 1) * 100),
         "as_of": closes.index[-1].strftime("%Y-%m-%d"),
-        "source_ticker": source,
+        "source_ticker": ticker,
     }
 
 
 def fetch_latest_price(ticker: str) -> Optional[dict]:
-    key = ("price", ticker)
-    if _failed_recently(key):
+    for symbol in (ticker, FALLBACK_TICKERS.get(ticker)):
+        key = ("price", symbol)
+        if not symbol or _failed_recently(key):
+            continue
+        try:
+            return _cached_latest_price(symbol)
+        except Exception:
+            _mark_failed(key)
+    return None
+
+
+def fear_greed_rating(value):
+    if isinstance(value, bool):
         return None
     try:
-        return _cached_latest_price(ticker)
-    except Exception:
-        _mark_failed(key)
+        value = float(value)
+    except (ValueError, TypeError, OverflowError):
         return None
+    if not 0 <= value <= 100:
+        return None
+    for upper, rating in ((25, "extreme fear"), (45, "fear"), (55, "neutral"), (75, "greed")):
+        if value < upper:
+            return rating
+    return "extreme greed"
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
@@ -134,24 +186,23 @@ def _cached_fear_greed() -> dict:
             r.raise_for_status()
             data = r.json()
             fg = data.get("fear_and_greed") if isinstance(data, dict) else None
-            if not isinstance(fg, dict) or fg.get("score") is None or not fg.get("rating"):
+            if not isinstance(fg, dict) or not fear_greed_rating(fg.get("score")):
                 raise ValueError("CNN 응답 형식 불완전")
             components = {}
             for comp_key in config.FEAR_GREED_COMPONENTS:
                 comp = data.get(comp_key)
-                if isinstance(comp, dict) and isinstance(comp.get("score"), (int, float)):
+                if isinstance(comp, dict) and fear_greed_rating(comp.get("score")):
                     components[comp_key] = {
                         "score": float(comp["score"]),
-                        "rating": str(comp.get("rating") or ""),
+                        "rating": fear_greed_rating(comp["score"]),
+                        "timestamp": comp.get("timestamp"),
                     }
             return {
                 "components": components,
                 "score": float(fg["score"]),
-                "rating": str(fg["rating"]),
-                "previous_close": fg.get("previous_close"),
-                "previous_1_week": fg.get("previous_1_week"),
-                "previous_1_month": fg.get("previous_1_month"),
-                "previous_1_year": fg.get("previous_1_year"),
+                "rating": fear_greed_rating(fg["score"]),
+                **{k: float(fg[k]) if fear_greed_rating(fg.get(k)) else None
+                   for k in ("previous_close", "previous_1_week", "previous_1_month", "previous_1_year")},
                 "timestamp": fg.get("timestamp"),
             }
         except Exception as e:
@@ -197,9 +248,10 @@ def _cached_fred_series(series_id: str, api_key: str, days: int) -> pd.DataFrame
     if not obs:
         raise FetchError(last_err or "관측치 없음")
     df = pd.DataFrame(obs)
-    df["date"] = pd.to_datetime(df["date"])
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    df = df.dropna(subset=["value"]).sort_values("date").reset_index(drop=True)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["value"] = pd.to_numeric(df["value"], errors="coerce").replace([float("inf"), -float("inf")], None)
+    df = df.dropna(subset=["date", "value"]).drop_duplicates("date").sort_values("date").reset_index(drop=True)
+    df["value"] = df["value"].astype(float)
     if df.empty:
         raise FetchError("숫자 관측치 없음")
     return df[["date", "value"]]
@@ -235,7 +287,7 @@ def _adjusted(df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def _cached_multi_close(tickers: tuple, period: str) -> pd.DataFrame:
+def _cached_multi_close(tickers: tuple, period: str, session) -> pd.DataFrame:
     closes = pd.DataFrame()
     try:
         # yf.download 한 번으로 묶어 부른다 (내부적으로는 티커별로 순차 요청)
@@ -248,17 +300,25 @@ def _cached_multi_close(tickers: tuple, period: str) -> pd.DataFrame:
         closes = pd.DataFrame()
 
     # yf.download는 일부 티커가 실패해도 예외 없이 빈 열만 남긴다 — 빠진 티커는 개별로 다시 받는다
-    missing = [t for t in tickers if t not in closes or not closes[t].notna().any()]
-    for t in missing:
-        one = _fetch_history_with_retry(t, period)
-        if not one.empty:
-            series = _adjusted(one)
-            series.index = series.index.tz_localize(None) if series.index.tz is not None else series.index
-            closes = closes.join(series.rename(t), how="outer") if not closes.empty else series.to_frame(t)
-    closes = closes.dropna(how="all")
+    until = open_session() or session
+    series_by_ticker = {}
+    for t in tickers:
+        try:
+            series = daily_values(closes[t], session=until) if t in closes else pd.Series(dtype=float)
+            if series.empty:
+                one = _adjusted(_fetch_history_with_retry(t, period))
+                if not isinstance(one, pd.Series):
+                    continue
+                series = daily_values(one, session=until)
+            if not series.empty:
+                series_by_ticker[t] = series
+        except (TypeError, ValueError, KeyError, AttributeError):
+            continue
+    closes = pd.DataFrame(series_by_ticker).sort_index()
     missing = [t for t in tickers if t not in closes or not closes[t].notna().any()]
     if closes.empty:
         raise FetchError("일괄 조회 결과 없음")
+    missing.extend(t for t, s in series_by_ticker.items() if s.index[-1].date() < session)
     if missing:
         raise PartialFetch(closes, missing)
     return closes
@@ -270,11 +330,14 @@ _partial_memo: dict = {}
 def fetch_multi_close(tickers: tuple, period: str = "1y") -> pd.DataFrame:
     """여러 티커의 종가(배당 조정)를 열(column)=티커 형태로 돌려준다. 실패하면 빈 DataFrame.
     일부만 받아졌으면 그 부분을 돌려주되 캐시하지 않아 2분 뒤 다시 시도한다."""
-    key = ("multi", tickers, period)
+    session = latest_session()
+    key = ("multi", tickers, period, session)
     if _failed_recently(key):
         return _partial_memo.get(key, pd.DataFrame())
     try:
-        return _cached_multi_close(tickers, period)
+        result = _cached_multi_close(tickers, period, session)
+        _partial_memo.pop(key, None)
+        return result
     except PartialFetch as e:
         _mark_failed(key)
         _partial_memo[key] = e.partial
@@ -323,9 +386,35 @@ def fetch_macro(fred_key: str) -> dict:
             return name, fetch_fred_series(sid, fred_key, days=days)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
-            return dict(pool.map(run, plan.items()))
+            result = dict(pool.map(run, plan.items()))
     except Exception:
-        return {name: fetch_fred_series(sid, fred_key, days=days) for name, (sid, days) in plan.items()}
+        result = {name: fetch_fred_series(sid, fred_key, days=days) for name, (sid, days) in plan.items()}
+    # 공표된 실시간 지표가 우선이다. 지연 시 수정된 실업률로 계산한 값은 따로 표시한다.
+    official = result["sahm"]
+    computed = sahm_rule(result["unemployment"])
+    if not computed.empty and (official.empty or computed.index[-1] > official["date"].iloc[-1]):
+        result["sahm"] = computed.rename("value").rename_axis("date").reset_index()
+        result["sahm"].attrs["calculated"] = True
+    return result
+
+
+def _monthly(df):
+    if df.empty:
+        return pd.Series(dtype=float)
+    s = daily_values(df.set_index("date")["value"], us_stock=False, positive=False)
+    if s.empty:
+        return s
+    s.index = s.index.to_period("M").to_timestamp()
+    return s[~s.index.duplicated(keep="last")]
+
+
+def sahm_rule(unemployment):
+    """이번 달 3개월 평균에서 직전 12개월의 3개월 평균 최저치를 뺀다."""
+    s = _monthly(unemployment)
+    if s.empty:
+        return s
+    avg = s.where(s >= 0).asfreq("MS").rolling(3).mean()
+    return (avg - avg.shift(1).rolling(12).min()).round(10).dropna()
 
 
 def cpi_yoy(cpi_df: pd.DataFrame) -> pd.Series:
@@ -334,21 +423,29 @@ def cpi_yoy(cpi_df: pd.DataFrame) -> pd.Series:
     발표가 빠진 달(예: 2025년 10월 셧다운)이 있어도 12개월 전과 비교하도록 날짜로 맞춘다.
     행 기준으로 12칸 밀면 빠진 달 이후로는 13개월 전과 비교하게 된다.
     """
-    if cpi_df.empty:
-        return pd.Series(dtype=float)
-    s = cpi_df.set_index("date")["value"].asfreq("MS")
-    return ((s / s.shift(12) - 1) * 100).dropna()
+    s = _monthly(cpi_df)
+    if s.empty:
+        return s
+    s = s.where(s > 0)
+    return ((s / s.shift(12, freq="MS") - 1) * 100).dropna()
 
 
 def value_months_ago(series: pd.Series, dates: pd.Series, months: int = 1):
     """날짜 기준으로 N개월 전(또는 그 직전) 값. 없으면 None."""
-    s = pd.Series(series.values, index=pd.to_datetime(dates.values)).dropna().sort_index()
+    s = daily_values(pd.Series(series.to_numpy(), index=dates), us_stock=False, positive=False)
     if s.empty:
         return None
     target = s.index[-1] - pd.DateOffset(months=months)
     if target < s.index[0]:
         return None
-    return float(s.asof(target))
+    prior = s.loc[:target]
+    if prior.empty or target - prior.index[-1] > pd.Timedelta(days=7):
+        return None
+    return float(prior.iloc[-1])
+
+
+def same_date(a, b):
+    return not a.empty and not b.empty and a["date"].iloc[-1] == b["date"].iloc[-1]
 
 
 def sector_returns(periods) -> pd.DataFrame:
@@ -357,30 +454,38 @@ def sector_returns(periods) -> pd.DataFrame:
     tickers = tuple(config.SECTOR_ETFS.values())
     names = {t: n for n, t in config.SECTOR_ETFS.items()}
     closes = fetch_multi_close(tickers, period="1y")
-    longest = max(n for _, n in periods)
+    if closes.empty:
+        return pd.DataFrame()
+    # 비교일은 모든 섹터에 공통이다. 한 종목의 빈칸을 휴장일로 세지 않는다.
+    sessions = [closes.index.max().date()]
+    for _ in range(max(n for _, n in periods)):
+        sessions.append(previous_session(sessions[-1]))
     rows = []
     last_dates = {}
     for t in tickers:
         if closes.empty or t not in closes:
             continue
         s = closes[t].dropna()
-        if len(s) <= longest:
+        if s.empty:
+            continue
+        last_dates[names[t]] = s.index[-1]
+        if s.index[-1].date() != sessions[0]:
             continue
         row = {"섹터": names[t], "티커": t}
         for label, n in periods:
-            row[label] = (float(s.iloc[-1]) / float(s.iloc[-1 - n]) - 1) * 100
+            prev = s.get(pd.Timestamp(sessions[n]))
+            row[label] = (float(s.iloc[-1]) / prev - 1) * 100 if pd.notna(prev) and prev > 0 else float("nan")
         if len(s) >= config.MA_WINDOW:
             ma = float(s.rolling(config.MA_WINDOW).mean().iloc[-1])
-            row["200일선 대비"] = (float(s.iloc[-1]) / ma - 1) * 100
+            if ma > 0:
+                row["200일선 대비"] = (float(s.iloc[-1]) / ma - 1) * 100
         rows.append(row)
-        last_dates[names[t]] = s.index[-1]
     out = pd.DataFrame(rows)
-    loaded = set(out["티커"]) if not out.empty else set()
-    out.attrs["missing"] = [names[t] for t in tickers if t not in loaded]
+    out.attrs["missing"] = [names[t] for t in tickers if names[t] not in last_dates]
     if last_dates:
         latest = max(last_dates.values())
         out.attrs["as_of"] = latest.strftime("%Y-%m-%d")
-        out.attrs["lagging"] = [f"{n}({d:%m-%d})" for n, d in last_dates.items() if d < latest]
+        out.attrs["lagging"] = [f"{n}({d:%Y-%m-%d})" for n, d in last_dates.items() if d < latest]
     return out
 
 

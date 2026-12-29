@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import isfinite
 from typing import Optional
 
 import pandas as pd
@@ -27,21 +28,29 @@ def _icon(level: str) -> str:
 
 
 def _five_day_change_bp(series: pd.Series) -> Optional[float]:
-    if len(series) < 6:
+    if len(series) < 6 or not all(pd.notna(v) and isfinite(v) for v in series.iloc[-6:]):
         return None
-    return float((series.iloc[-1] - series.iloc[-6]) * 100)
+    return round(float(series.iloc[-1] - series.iloc[-6]) * 100, 8)
+
+
+def _missing():
+    return Signal("neutral", _icon("neutral"), "데이터 없음", "해석할 수 있는 값이 없습니다.")
+
+
+def _invalid(value):
+    return pd.isna(value) or not isfinite(value)
 
 
 def interpret_10y(series: pd.Series) -> Signal:
-    if series.empty:
-        return Signal("neutral", _icon("neutral"), "데이터 없음", "FRED 응답을 받지 못했습니다.")
+    if series.empty or _invalid(series.iloc[-1]):
+        return _missing()
     latest = float(series.iloc[-1])
     change_bp = _five_day_change_bp(series)
 
     if change_bp is None:
         return Signal(
             "neutral", _icon("neutral"),
-            f"현재 {latest:.2f}%",
+            f"{latest:.2f}%",
             "5일 변동을 계산할 데이터가 부족합니다.",
         )
 
@@ -60,89 +69,122 @@ def interpret_10y(series: pd.Series) -> Signal:
     return Signal(
         "safe", _icon("safe"),
         f"{latest:.2f}% (5일 {change_bp:+.0f}bp)",
-        "최근 5일 변동이 ±30bp 이내로 안정적입니다.",
+        f"최근 5일 변동이 ±{config.YIELD_5D_BP_THRESHOLD}bp 안쪽이라 안정적입니다.",
     )
 
 
 def interpret_hy_spread(series: pd.Series) -> Signal:
-    if series.empty:
-        return Signal("neutral", _icon("neutral"), "데이터 없음", "FRED 응답을 받지 못했습니다.")
+    if series.empty or _invalid(series.iloc[-1]):
+        return _missing()
     latest = float(series.iloc[-1])
     change_bp = _five_day_change_bp(series)
 
     if latest > config.HY_SPREAD_LEVELS["danger"]:
         level = "danger"
         headline = f"{latest:.2f}% — 신용 경색·침체 신호"
-        detail = "7%를 넘는 구간은 2008년·2020년 같은 위기 국면에서 나타났습니다. 위험자산 노출 축소를 고려할 구간."
+        detail = f"{config.HY_SPREAD_LEVELS['danger']:g}%를 넘는 구간은 2008년·2020년 같은 위기 국면에서 나타났습니다."
     elif latest > config.HY_SPREAD_LEVELS["warning"]:
         level = "watch"
         headline = f"{latest:.2f}% — 신용 우려 확산"
-        detail = "5–7%는 시장이 신용 리스크를 본격적으로 반영하기 시작하는 구간입니다."
-    elif latest > config.HY_SPREAD_LEVELS["safe"]:
+        detail = "시장이 기업의 부도 위험을 본격적으로 반영하기 시작하는 구간입니다."
+    elif latest >= config.HY_SPREAD_LEVELS["safe"]:
         level = "neutral"
         headline = f"{latest:.2f}% — 중립"
         detail = "장기 평균 부근의 정상 수준입니다."
     else:
         level = "safe"
         headline = f"{latest:.2f}% — 위험선호 강함"
-        detail = "스프레드가 좁다는 것은 투자자들이 정크본드까지 적극적으로 매수하고 있다는 뜻입니다."
+        detail = "스프레드가 좁다는 것은 투자자들이 신용등급이 낮은 채권까지 적극적으로 사고 있다는 뜻입니다."
 
     if change_bp is not None and change_bp >= config.HY_SPREAD_5D_BP_THRESHOLD:
         level = "danger"
-        detail += f" 다만 5일간 +{change_bp:.0f}bp 급확대 — 주식 하락 선행지표일 수 있어 조기경보입니다."
+        headline = f"{latest:.2f}% — 5일간 +{change_bp:.0f}bp 확대"
+        detail = f"5일 만에 {config.HY_SPREAD_5D_BP_THRESHOLD}bp 이상 벌어졌습니다. 주식 하락보다 먼저 나타날 때가 있어 조기경보로 봅니다."
 
     return Signal(level, _icon(level), headline, detail)
 
 
 def interpret_vix(latest: float) -> Signal:
+    if _invalid(latest) or latest < 0:
+        return _missing()
     if latest < config.VIX_LEVELS["safe"]:
         return Signal("safe", _icon("safe"), f"{latest:.2f} — 매우 낮음",
-                      "변동성이 매우 낮은 구간. 시장이 안일(complacency)할 수 있어 역설적으로 변곡점 주의.")
+                      "변동성이 매우 낮은 구간입니다. 시장이 방심한 상태일 수 있어 오히려 분위기가 바뀌는 때를 조심해서 봅니다.")
     if latest < config.VIX_LEVELS["warning"]:
         return Signal("neutral", _icon("neutral"), f"{latest:.2f} — 정상",
                       "장기 평균(약 19–20) 부근의 정상적인 변동성 수준입니다.")
     if latest < config.VIX_LEVELS["danger"]:
         return Signal("watch", _icon("watch"), f"{latest:.2f} — 경계",
-                      "투자자들이 헤지 비용을 높게 지불하기 시작한 구간. 우려가 형성되는 단계.")
+                      "투자자들이 하락에 대비하는 비용을 높게 내기 시작한 구간입니다. 우려가 형성되는 단계입니다.")
     if latest < 40:
         return Signal("danger", _icon("danger"), f"{latest:.2f} — 공포",
-                      "공포 영역. 주식시장 단기 급락 또는 매크로 충격이 진행 중일 가능성.")
+                      "공포 영역입니다. 주식시장의 단기 급락이나 큰 경제 충격이 진행 중일 수 있습니다.")
     return Signal("danger", _icon("danger"), f"{latest:.2f} — 패닉",
-                  "패닉 영역 (40+). 역사적으로 2008·2020 같은 위기 국면에서만 나타남.")
+                  "패닉 영역(40 이상)입니다. 과거 2008년·2020년 같은 위기 국면에서 나타났습니다.")
 
 
 def interpret_move(latest: float) -> Signal:
+    if _invalid(latest) or latest < 0:
+        return _missing()
     if latest < config.MOVE_LEVELS["safe"]:
         return Signal("safe", _icon("safe"), f"{latest:.2f} — 낮음",
-                      "채권시장 변동성이 낮음. 금리 경로에 대한 시장 합의가 안정적.")
+                      "채권시장 변동성이 낮습니다. 금리 경로에 대한 시장의 생각이 안정적입니다.")
     if latest < config.MOVE_LEVELS["warning"]:
         return Signal("neutral", _icon("neutral"), f"{latest:.2f} — 정상",
                       "정상 범위. 금리 변동성이 평균 수준입니다.")
     if latest < config.MOVE_LEVELS["danger"]:
         return Signal("watch", _icon("watch"), f"{latest:.2f} — 경계",
-                      "채권시장 불안 상승. 통화정책 불확실성 또는 인플레이션 우려가 반영되는 구간.")
+                      "채권시장 불안이 커지고 있습니다. 통화정책의 불확실성이나 물가 우려가 반영되는 구간입니다.")
     return Signal("danger", _icon("danger"), f"{latest:.2f} — 채권시장 스트레스",
-                  "140+ 영역은 2022·2023년 SVB 사태처럼 채권시장 스트레스가 극심한 국면. "
-                  "금리 충격이 주식·신용으로 전이될 위험.")
+                  f"{config.MOVE_LEVELS['danger']:g} 이상은 2022–2023년 SVB 사태 때처럼 채권시장 스트레스가 심한 구간입니다. "
+                  "금리 충격이 주식과 신용시장으로 번질 위험이 있습니다.")
+
+
+def on_same_dates(a: pd.DataFrame, b: pd.DataFrame, rows: int = 1):
+    """두 계열에 모두 값이 있는 날만 남긴다. 발표가 하루씩 어긋나도 같은 기간끼리 비교하기 위해서다.
+
+    겹치는 날이 rows보다 적거나 한쪽이 7일 넘게 뒤처졌으면 None.
+    """
+    if a.empty or b.empty:
+        return None
+    a, b = (df[["date", "value"]].drop_duplicates("date", keep="last") for df in (a, b))
+    both = a.merge(b, on="date", suffixes=("_a", "_b")).sort_values("date")
+    latest = max(a["date"].max(), b["date"].max())
+    if len(both) < rows or latest - both["date"].iloc[-1] > pd.Timedelta(days=7):
+        return None
+    return both.set_index("date")
+
+
+def combine_rates(y, h):
+    """10년물과 HY 스프레드를 두 지표가 모두 나온 날끼리 맞춰 종합한다."""
+    both = on_same_dates(y, h, rows=6)
+    if both is None:
+        return Signal("neutral", _icon("neutral"), "판단 보류", "두 지표의 같은 기간 자료가 필요합니다.")
+    return combine(interpret_10y(both["value_a"]), interpret_hy_spread(both["value_b"]),
+                   _five_day_change_bp(both["value_a"]), _five_day_change_bp(both["value_b"]))
 
 
 def combine(yield_sig: Signal, hy_sig: Signal,
             yield_change_bp: Optional[float],
             hy_change_bp: Optional[float]) -> Signal:
-    yc = yield_change_bp or 0
-    hc = hy_change_bp or 0
+    if _invalid(yield_change_bp) or _invalid(hy_change_bp):
+        return _missing()
+    yc = round(yield_change_bp, 8)
+    hc = round(hy_change_bp, 8)
 
     if yc >= config.YIELD_5D_BP_THRESHOLD and hc >= config.HY_SPREAD_5D_BP_THRESHOLD:
         return Signal(
             "danger", _icon("danger"),
             "강한 위험 — 금리·스프레드 동시 상승",
-            "긴축 또는 스태그플레이션 우려가 동시에 작동하는 상황입니다. 주식·신용 양쪽에 비우호적.",
+            f"5일 동안 금리는 {yc:.0f}bp, 신용 스프레드는 {hc:.0f}bp 올랐습니다. "
+            "긴축이나 스태그플레이션 우려가 함께 작동할 때의 모습으로, 주식과 신용 양쪽에 좋지 않습니다.",
         )
     if yc <= -config.YIELD_5D_BP_THRESHOLD and hc >= config.HY_SPREAD_5D_BP_THRESHOLD:
         return Signal(
             "danger", _icon("danger"),
             "침체 우려 — 금리 하락 + 스프레드 상승",
-            "안전자산(국채) 쏠림과 신용 악화가 동시에 나타나는 전형적 리세션 패턴입니다.",
+            f"5일 동안 금리는 {abs(yc):.0f}bp 내리고 신용 스프레드는 {hc:.0f}bp 올랐습니다. "
+            "국채 쏠림과 신용 악화가 함께 나타나는, 경기 침체기에 자주 보이는 모습입니다.",
         )
 
     levels = ["safe", "neutral", "watch", "danger"]
@@ -161,10 +203,24 @@ CURVE_CAVEAT = ("과거 미국 경기침체에 약 6–24개월 앞서 나타났
                 "침체가 오지 않아 시점을 맞히는 도구로는 한계가 있습니다.")
 
 
+def curve_from_frames(two, three):
+    if two.empty or three.empty:
+        return interpret_yield_curve(pd.Series(dtype=float), pd.Series(dtype=float))
+    both = on_same_dates(two, three)
+    if both is None:
+        return Signal("neutral", _icon("neutral"), "판단 보류", "두 금리차의 기준일이 크게 다릅니다.")
+    return interpret_yield_curve(both["value_a"], both["value_b"])
+
+
 def interpret_yield_curve(t10y2y: pd.Series, t10y3m: pd.Series) -> Signal:
-    s2, s3 = t10y2y.dropna(), t10y3m.dropna()
+    def valid(series):
+        s = series.replace([float("inf"), -float("inf")], float("nan")).dropna()
+        return s[~s.index.duplicated(keep="last")].sort_index()
+    s2, s3 = valid(t10y2y), valid(t10y3m)
     if s2.empty or s3.empty:
         return Signal("neutral", _icon("neutral"), "데이터 없음", "FRED 응답을 받지 못했습니다.")
+    if isinstance(s2.index, pd.DatetimeIndex) and isinstance(s3.index, pd.DatetimeIndex) and s2.index[-1] != s3.index[-1]:
+        return Signal("neutral", _icon("neutral"), "판단 보류", "두 금리차의 기준일이 다릅니다.")
     now2, now3 = float(s2.iloc[-1]), float(s3.iloc[-1])
     values = f"10Y-2Y {now2:+.2f}%p · 10Y-3M {now3:+.2f}%p"
 
@@ -177,13 +233,16 @@ def interpret_yield_curve(t10y2y: pd.Series, t10y3m: pd.Series) -> Signal:
         return Signal("watch", _icon("watch"), f"{leg}만 역전 ({values})",
                       f"두 금리차 중 {leg}만 음수입니다.{note} " + CURVE_CAVEAT)
 
-    # 최근 1년 안에 한 달(20거래일) 이상 역전됐다가 풀렸다면, 과거 침체는 이 정상화 시점 전후에 시작된 경우가 많았다
+    # 음수인 날의 수를 세므로 연속 기간이나 해소 시점은 단정하지 않는다.
     lookback = config.YIELD_CURVE_LOOKBACK_DAYS
     recently = [name for name, s in (("10Y-2Y", s2), ("10Y-3M", s3)) if int((s.tail(lookback) < 0).sum()) >= 20]
     if recently:
-        return Signal("watch", _icon("watch"), f"역전 해소 직후 ({values})",
-                      f"최근 1년 안에 {'·'.join(recently)} 금리차가 한 달 이상 역전됐다가 다시 양수로 돌아왔습니다. "
-                      "과거 경기침체는 역전 자체보다 이 정상화 시점 전후에 시작된 경우가 많아 주의가 필요합니다.")
+        return Signal("watch", _icon("watch"), f"최근 1년 안에 역전됐다가 풀림 ({values})",
+                      f"최근 1년 동안 {'·'.join(recently)} 금리차가 음수인 날이 20일 이상이었고 지금은 음수가 아닙니다. "
+                      "과거 경기침체는 역전 자체보다 역전이 풀린 시점 전후에 시작된 경우가 많아 주의가 필요합니다.")
+    if now2 == 0 or now3 == 0:
+        return Signal("neutral", _icon("neutral"), f"금리차 0 포함 ({values})",
+                      "금리차가 0이면 두 금리가 같습니다. 음수일 때만 역전입니다.")
     return Signal("safe", _icon("safe"), f"정상 — 우상향 곡선 ({values})",
                   "장기 금리가 단기 금리보다 높은 정상적인 모양입니다. 채권시장이 경기 침체를 가격에 반영하지 않고 있습니다.")
 
@@ -192,19 +251,19 @@ SAHM_DEFINITION = "실업률 3개월 평균이 직전 12개월 동안의 3개월
 
 
 def interpret_sahm(series: pd.Series) -> Signal:
-    s = series.dropna()
-    if s.empty:
-        return Signal("neutral", _icon("neutral"), "데이터 없음", "FRED 응답을 받지 못했습니다.")
-    v = float(s.iloc[-1])
+    if series.empty or _invalid(series.iloc[-1]):
+        return _missing()
+    v = float(series.iloc[-1])
+    limit = config.SAHM_LEVELS["danger"]
     if v >= config.SAHM_LEVELS["danger"]:
         return Signal("danger", _icon("danger"), f"{v:.2f}%p — 침체 신호 발동",
-                      f"{SAHM_DEFINITION}가 0.5%p를 넘었습니다. 1970년 이후 거의 모든 미국 경기침체 초기에 나타난 "
+                      f"{SAHM_DEFINITION}가 {limit:g}%p 이상입니다. 1970년 이후 거의 모든 미국 경기침체 초기에 나타난 "
                       "신호지만, 2024년 7–9월에는 침체 없이 발동한 적이 있어 다른 지표와 함께 봐야 합니다.")
     if v >= config.SAHM_LEVELS["watch"]:
-        return Signal("watch", _icon("watch"), f"{v:.2f}%p — 상승 중",
-                      f"{SAHM_DEFINITION}가 커지고 있습니다. 0.5%p에 닿으면 경기침체 신호로 봅니다.")
+        return Signal("watch", _icon("watch"), f"{v:.2f}%p — 경계",
+                      f"{SAHM_DEFINITION}가 경계 구간에 있습니다. {limit:g}%p에 닿으면 경기침체 신호로 봅니다.")
     return Signal("safe", _icon("safe"), f"{v:.2f}%p — 안정",
-                  f"실업률 급등 신호가 없습니다 ({SAHM_DEFINITION}; 0.5%p 이상이면 침체 신호).")
+                  f"실업률 급등 신호가 없습니다 ({SAHM_DEFINITION}; {limit:g}%p 이상이면 침체 신호).")
 
 
 def combine_cycle(curve_sig: Signal, sahm_sig: Signal) -> Signal:

@@ -84,7 +84,8 @@ jobs:
           FORCE_SEND: ${{ inputs.force_send }}
 
       - name: Save last judged dates
-        if: hashFiles('.ma200-state.json') != ''
+        # 첫 발송이 실패해도 전송 전의 시작 날짜를 다음 실행에 넘긴다.
+        if: ${{ !cancelled() && hashFiles('.ma200-state.json') != '' }}
         uses: actions/cache/save@v5
         with:
           path: .ma200-state.json
