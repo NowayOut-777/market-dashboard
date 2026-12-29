@@ -792,7 +792,7 @@ def format_delta(change: float, unit: str) -> tuple:
 
 def macro_metric(label: str, df: pd.DataFrame, unit: str, fred_key: str,
                  delta_scale: float = 100, delta_unit: str = "bp", delta_color: str = "off",
-                 note: str = ""):
+                 note: str = "", monthly: bool = False):
     """df: date/value 열. 변화량은 행 개수가 아니라 날짜 기준 1개월 전 값과 비교한다
     (일별 계열은 주말 행이 섞여 있고, 월별 계열은 발표가 빠진 달이 있다)."""
     if df.empty or df["value"].dropna().empty:
@@ -801,6 +801,12 @@ def macro_metric(label: str, df: pd.DataFrame, unit: str, fred_key: str,
         return
     last = float(df["value"].dropna().iloc[-1])
     prev = dfetch.value_months_ago(df["value"], df["date"], months=1)
+    if prev is None and monthly:
+        # 발표가 빠진 달이 끼면(예: 2025년 10월 CPI) 전월 값이 없다. 바로 앞의 값과 비교하고 어느 달인지 적는다.
+        before = df.dropna(subset=["value"]).iloc[:-1]
+        if not before.empty:
+            prev = float(before["value"].iloc[-1])
+            note = f"{pd.Timestamp(before['date'].iloc[-1]):%Y-%m} 값과 비교 (그 뒤 달은 자료 없음)"
     delta, flat = (None, False)
     if prev is not None:
         delta, flat = format_delta((last - prev) * delta_scale, delta_unit)
@@ -844,14 +850,14 @@ def render_section_macro():
         yoy = dfetch.cpi_yoy(m["cpi"])
         yoy_df = pd.DataFrame({"date": yoy.index, "value": yoy.values})
         macro_metric("소비자물가 CPI (전년비)", yoy_df, "%", fred_key, delta_scale=1, delta_unit="%p",
-                     delta_color="inverse", note="전월 대비 상승률 변화")
+                     delta_color="inverse", note="전월 대비 상승률 변화", monthly=True)
     with row2[1]:
         macro_metric("실업률", m["unemployment"], "%", fred_key, delta_scale=1, delta_unit="%p",
-                     delta_color="inverse", note="전월 대비 변화")
+                     delta_color="inverse", note="전월 대비 변화", monthly=True)
     with row2[2]:
         macro_metric("삼의 법칙 (침체 지표)", m["sahm"], "%p", fred_key, delta_scale=1, delta_unit="%p",
                      delta_color="inverse", note=("실업률로 계산 · " if m["sahm"].attrs.get("calculated") else "")
-                     + "0.5%p 이상이면 침체 신호")
+                     + "0.5%p 이상이면 침체 신호", monthly=True)
 
     s2, s3 = m["t10y2y"], m["t10y3m"]
     if not s2.empty or not s3.empty:

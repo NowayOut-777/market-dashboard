@@ -99,6 +99,21 @@ def test_distinct_fed_dates_and_single_fred_row(monkeypatch, screen):
     assert all(c.kwargs["delta"] is None for c in st.metric.call_args_list[-8:-6])
 
 
+def test_missing_month_compares_with_last_known(monkeypatch, screen):
+    metric, caption = Mock(), Mock()
+    monkeypatch.setattr(st, "metric", metric)
+    monkeypatch.setattr(st, "caption", caption)
+    df = pd.DataFrame({"date": pd.to_datetime(["2026-08-01", "2026-09-01", "2026-11-01"]), "value": [3.5, 3.74, 3.68]})
+    kw = dict(delta_scale=1, delta_unit="%p", note="전월 대비 상승률 변화")
+    screen.macro_metric("CPI", df, "%", "key", monthly=True, **kw)
+    assert metric.call_args.kwargs["delta"] == "-0.06%p" and "2026-09 값과 비교" in caption.call_args.args[0]
+    screen.macro_metric("CPI", df, "%", "key", **kw)
+    assert metric.call_args.kwargs["delta"] is None
+    whole = pd.DataFrame({"date": pd.to_datetime(["2026-10-01", "2026-11-01"]), "value": [3.7, 3.68]})
+    screen.macro_metric("CPI", whole, "%", "key", monthly=True, **kw)
+    assert metric.call_args.kwargs["delta"] == "-0.02%p" and "전월 대비" in caption.call_args.args[0]
+
+
 def test_cnn_unknown_and_component_time(monkeypatch, screen):
     key = next(iter(config.FEAR_GREED_COMPONENTS))
     monkeypatch.setattr(data, "fetch_fear_greed", lambda: {
