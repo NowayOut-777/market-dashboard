@@ -188,3 +188,22 @@ def test_expired_partial_data_is_released(monkeypatch):
     data._mark_failed("new")
     assert "old" not in data._partial_memo and "old" not in data._fail_memo
     assert data._failed_recently("recent")
+
+
+def test_sector_ma_uses_only_finished_days(monkeypatch):
+    idx = [d for d in pd.bdate_range("2024-12-01", "2025-12-22") if is_session(d.date())][-201:]
+    close = pd.DataFrame({"XLK": [200.] + [100.] * 199 + [100.2]}, index=idx)
+    monkeypatch.setattr(data, "fetch_multi_close", lambda *a, **kw: close)
+    monkeypatch.setattr(data, "latest_session", lambda: date(2025, 12, 19))
+    out = data.sector_returns((("1일", 1),))
+    assert out["200일선 대비"].iloc[0] == pytest.approx((100.2 / 100.5 - 1) * 100)
+
+
+def test_price_change_across_a_gap_names_the_compared_day(monkeypatch):
+    days = ["2024-06-03", "2024-06-05"]
+    monkeypatch.setattr(data, "_fetch_history_with_retry",
+                        lambda *args: pd.DataFrame({"Close": [1300, 1326]}, index=pd.to_datetime(days)))
+    assert data.fetch_latest_price("KRW=X")["compared_to"] == "2024-06-03"
+    days[1] = "2024-06-04"
+    data._cached_latest_price.clear()
+    assert "compared_to" not in data.fetch_latest_price("KRW=X")

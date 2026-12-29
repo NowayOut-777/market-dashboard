@@ -14,7 +14,8 @@
 기타 환경변수:
   ALERT_STATE_PATH → 지수별로 마지막에 판단한 거래일을 적어 두는 파일. 데이터가 늦거나 실행이
                      빠진 날이 있으면 다음 실행이 그날까지 이어서 판단한다. 휴장일에 돌아도
-                     마찬가지다. 없으면 당일만 본다.
+                     마찬가지다. 없으면 당일만 본다. 비어 있던 거래일은 "recheck"에 적어 두고
+                     최근 거래일 안에 채워지면 그 날과 다음 날을 다시 판단한다.
   FORCE_SEND=true  → 이벤트가 없어도 현재 상태 메일 발송 (설정 테스트용)
   DRY_RUN=1        → 메일 대신 stdout 출력 (로컬 테스트용)
 """
@@ -47,6 +48,7 @@ INDICES = {
 }
 MA_WINDOW = 200
 BAND_PCT = 1.0
+RECHECK_SESSIONS = 5  # 빈 거래일이 채워지면 다시 판단하는 범위
 ALERT_LABEL = "ma200-alert"
 
 DRY_RUN = os.getenv("DRY_RUN", "") == "1"
@@ -103,8 +105,11 @@ def events_at(closes: pd.Series, ma: pd.Series, i: int) -> list:
     return events
 
 
-def analyze(name: str, closes: pd.Series, source: str, judged: str = "") -> dict:
-    """judged는 지난 실행이 판단한 마지막 거래일(YYYY-MM-DD). 그 뒤 거래일만 본다."""
+def analyze(name: str, closes: pd.Series, source: str, judged: str = "", recheck: dict = None) -> dict:
+    """judged는 지난 실행이 판단한 마지막 거래일(YYYY-MM-DD). 그 뒤 거래일을 본다.
+
+    recheck의 missing은 비어 있던 채 지나간 거래일, sent는 그 뒤에 이미 알린 이벤트다.
+    """
     if len(closes) < MA_WINDOW + 1:
         raise ValueError("두 거래일의 이동평균을 계산할 종가가 부족합니다.")
     ma = closes.rolling(MA_WINDOW).mean()
@@ -121,17 +126,40 @@ def analyze(name: str, closes: pd.Series, source: str, judged: str = "") -> dict
     for j in range(start, len(days)):
         if closes.index[j - 1].date() != previous_session(closes.index[j].date()):
             print(f"::warning::{name} {days[j]} 직전 거래일 종가가 없어 {days[j - 1]} 종가와 비교합니다.")
-    for i in range(start, len(days)):
+    missing, sent = (recheck or {}).get("missing", []), (recheck or {}).get("sent", [])
+    filled = set()
+    for day in missing:
+        if day in days:
+            j = days.index(day)
+            filled.update(range(j, min(j + 2, len(days))))
+    for i in sorted(filled.union(range(start, len(days)))):
+        show = i == len(days) - 1 and (FORCE_SEND or DRY_RUN)
         # 이미 판단한 거래일은 다시 알리지 않는다. 시험 발송은 마지막 날 상태를 그대로 보여 준다
-        if days[i] <= judged and not (i == len(days) - 1 and (FORCE_SEND or DRY_RUN)):
+        if days[i] <= judged and i not in filled and not show:
             continue
         for e in events_at(closes, ma, i):
+            if i in filled and f"{name}|{days[i]}|{e}" in sent and not show:
+                continue
             event_ids.append(f"{name}|{days[i]}|{e}")
             # 방금 끝난 장의 일이 아니면 아이콘 다음에 날짜를 넣는다 — 제목은 첫 칸 뒤부터 쓴다
             icon, text = e.split(" ", 1)
             events.append(e if days[i] == session else f"{icon} {days[i]} {text}")
 
+    window = [closes.index[-1].date()]
+    while len(window) < RECHECK_SESSIONS:
+        window.append(previous_session(window[-1]))
+    window = {str(d) for d in window}
+    gaps = {day for day in missing if day in window and day not in days}
+    # 이번에 처음 판단하는 날 바로 앞의 빈 거래일을 적어 둔다.
+    for i in range(start, len(days)):
+        day = previous_session(closes.index[i].date())
+        while days[i] > judged and str(day) in window and str(day) not in days:
+            gaps.add(str(day))
+            day = previous_session(day)
+    kept = sorted({x for x in sent + event_ids if gaps and x.split("|")[1] > min(gaps)})
+
     return {
+        "recheck": {"missing": sorted(gaps), "sent": kept} if gaps else {},
         "name": name,
         "source": source,
         "close": c_now,
@@ -452,6 +480,17 @@ def load_state() -> dict:
                     continue
                 if str(day) == value and day <= session and is_session(day):
                     valid[name] = value
+            # 옛 기록 파일에는 recheck가 없다.
+            saved = state.get("recheck")
+            if isinstance(saved, dict):
+                recheck = {
+                    name: {key: [x for x in value.get(key, []) if isinstance(x, str) and (key != "sent" or x.count("|") == 2)]
+                           for key in ("missing", "sent")}
+                    for name, value in saved.items() if name in INDICES and isinstance(value, dict)
+                    and all(isinstance(value.get(key, []), list) for key in ("missing", "sent"))
+                }
+                if recheck:
+                    valid["recheck"] = recheck
         return valid
     except (OSError, ValueError):
         return {}
@@ -477,6 +516,7 @@ def main() -> None:
         save_state(state)
     results = []
     failed = []
+    recheck = state.get("recheck", {})
     for name, (primary, fallback) in INDICES.items():
         closes, source = fetch_close_series(primary, fallback)
         if closes is None:
@@ -486,12 +526,18 @@ def main() -> None:
         as_of = str(closes.index[-1].date())
         judged = state[name]
         try:
-            results.append(analyze(name, closes, source, judged))
+            results.append(analyze(name, closes, source, judged, recheck.get(name)))
         except ValueError as exc:
             print(f"::warning::{name} 판단 보류 — {exc}")
             failed.append(name)
             continue
         state[name] = max(judged, as_of)
+        if results[-1]["recheck"]:
+            state.setdefault("recheck", recheck)[name] = results[-1]["recheck"]
+        else:
+            recheck.pop(name, None)
+            if not recheck:
+                state.pop("recheck", None)
 
     if failed:
         print(f"::warning::데이터 조회 실패: {', '.join(failed)}")

@@ -141,13 +141,17 @@ def _cached_latest_price(ticker: str) -> dict:
         raise FetchError(ticker)
     last = closes.iloc[-1]
     prev = closes.iloc[-2]
-    return {
+    result = {
         "price": float(last),
         "prev_close": float(prev),
         "change_pct": float((last / prev - 1) * 100),
         "as_of": closes.index[-1].strftime("%Y-%m-%d"),
         "source_ticker": ticker,
     }
+    # 직전 거래일 값이 비면 어느 날과 견줬는지 남긴다.
+    if closes.index[-2].date() < previous_session(closes.index[-1].date()):
+        result["compared_to"] = closes.index[-2].strftime("%Y-%m-%d")
+    return result
 
 
 def fetch_latest_price(ticker: str) -> Optional[dict]:
@@ -462,6 +466,7 @@ def sector_returns(periods) -> pd.DataFrame:
         sessions.append(previous_session(sessions[-1]))
     rows = []
     last_dates = {}
+    session = latest_session()
     for t in tickers:
         if closes.empty or t not in closes:
             continue
@@ -475,8 +480,10 @@ def sector_returns(periods) -> pd.DataFrame:
         for label, n in periods:
             prev = s.get(pd.Timestamp(sessions[n]))
             row[label] = (float(s.iloc[-1]) / prev - 1) * 100 if pd.notna(prev) and prev > 0 else float("nan")
-        if len(s) >= config.MA_WINDOW:
-            ma = float(s.rolling(config.MA_WINDOW).mean().iloc[-1])
+        # 200일선은 트래커처럼 마감한 날만으로 낸다.
+        done = s[[d.date() <= session for d in s.index]]
+        if len(done) >= config.MA_WINDOW:
+            ma = float(done.rolling(config.MA_WINDOW).mean().iloc[-1])
             if ma > 0:
                 row["200일선 대비"] = (float(s.iloc[-1]) / ma - 1) * 100
         rows.append(row)

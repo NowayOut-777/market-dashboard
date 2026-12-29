@@ -87,3 +87,47 @@ def test_sahm_boundaries_do_not_claim_trend():
     assert watch.level == "watch" and "상승" not in watch.headline
     sig = risk.interpret_sahm(pd.Series([0.5]))
     assert sig.level == "danger" and "이상" in sig.detail
+
+
+def frame(days, values):
+    return pd.DataFrame({"date": pd.to_datetime(days), "value": values})
+
+
+def test_combined_change_uses_the_real_fifth_session_back():
+    days = [f"2024-06-{d:02d}" for d in (3, 4, 5, 6, 7, 10, 11, 12)]
+    y = frame(days, [4.0] + [4.31] * 7).drop(index=3)
+    h = frame(days, [2.6] + [3.11] * 7).drop(index=4)
+    sig = risk.combine_rates(y, h)
+    assert "동시 상승" not in sig.headline and sig.headline != "판단 보류"
+    # 월말 주말 값은 거래일로 세지 않는다.
+    weekend = pd.concat([h, frame(["2024-06-08"], [3.11])]).sort_values("date")
+    assert risk.combine_rates(y, weekend).headline == sig.headline
+
+
+def test_bond_holiday_five_sessions_back_uses_the_day_before():
+    days = [f"2024-06-{d:02d}" for d in (3, 4, 5, 6, 7, 10, 11, 12)]
+    h = frame(days, [2.6] * 2 + [3.2] * 6)
+    # 10년물이 쉰 5일(기준일 12일의 5거래일 전) 대신 4일과 견준다.
+    sig = risk.combine_rates(frame(days, [4.0] * 2 + [4.4] * 6).drop(index=2), h)
+    assert "동시 상승" in sig.headline
+    # 앞의 공통된 날이 너무 멀면 판단하지 않는다.
+    far = frame(["2024-05-20"] + days, [4.0] + [4.4] * 8).drop(index=[1, 2, 3])
+    assert risk.combine_rates(far, pd.concat([frame(["2024-05-20"], [2.6]), h])).headline == "판단 보류"
+
+
+def test_inversion_days_are_counted_per_series():
+    days = pd.bdate_range("2024-06-03", periods=21)
+    two = frame(days, [-0.1] * 20 + [0.1])
+    three = frame(days, [0.2] * 21).iloc[1:]
+    assert "풀림" in risk.curve_from_frames(two, three).headline
+
+
+def test_curve_date_is_the_day_used():
+    two, three = frame(["2024-06-07", "2024-06-10"], [1, -1]), frame(["2024-06-07"], [2])
+    assert risk.curve_date(two, three) == pd.Timestamp("2024-06-07")
+
+
+def test_zero_spread_is_a_valid_neutral():
+    zero = risk.interpret_yield_curve(pd.Series([0.0]), pd.Series([0.2]))
+    assert "데이터 부족" not in risk.combine_cycle(zero, risk.interpret_sahm(pd.Series([0.1]))).headline
+    assert "데이터 부족" in risk.combine_cycle(zero, risk.interpret_sahm(pd.Series(dtype=float))).headline

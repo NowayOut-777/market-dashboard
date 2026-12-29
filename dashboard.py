@@ -593,7 +593,8 @@ def commodity_metric(name: str, ticker: str):
         value=f"{info['price']:,.2f}",
         delta=f"{info['change_pct']:+.2f}%",
     )
-    st.caption(f"기준일: {info['as_of']}")
+    compared = f" · {info['compared_to']} 값과 비교" if "compared_to" in info else ""
+    st.caption(f"기준일: {info['as_of']}{compared}")
     if is_possible_futures_roll(ticker, info["change_pct"]):
         st.caption("⚠️ 선물 월물 교체(롤오버) 시기엔 등락률이 과장될 수 있습니다")
 
@@ -947,7 +948,10 @@ def render_section_risk():
         st.write(curve_sig.detail)
         dates = [f"{label} {m[key]['date'].iloc[-1]:%Y-%m-%d}"
                  for key, label in (("t10y2y", "10Y-2Y"), ("t10y3m", "10Y-3M")) if not m[key].empty]
-        if dates:
+        used = risk.curve_date(m["t10y2y"], m["t10y3m"]) if len(dates) == 2 else None
+        if used is not None:
+            st.caption(f"기준일: {used:%Y-%m-%d}")
+        elif dates:
             st.caption("기준일: " + " · ".join(dates))
     with ccols[1]:
         st.markdown(f"#### {sahm_sig.icon} 삼의 법칙 (고용)")

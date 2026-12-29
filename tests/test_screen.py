@@ -152,3 +152,19 @@ def test_delayed_data_short_retry_and_session_change(monkeypatch):
     session[0] = date(2024, 7, 8)
     assert data.fetch_index_history("X")["Close"].iloc[-1] == 110
     assert get.call_count == 3
+
+
+def test_price_and_curve_show_the_compared_dates(monkeypatch, screen):
+    monkeypatch.setattr(data, "fetch_latest_price", lambda t: {
+        "price": 1326.0, "change_pct": 2.0, "as_of": "2024-06-05", "compared_to": "2024-06-03"})
+    screen.commodity_metric("원/달러", "KRW=X")
+    assert "2024-06-03 값과 비교" in str(st.caption.call_args_list)
+    def frame(days, values):
+        return pd.DataFrame({"date": pd.to_datetime(days), "value": values})
+    m = {k: pd.DataFrame() for k in ("fed_funds", "fed_upper", "fed_lower", "sahm")}
+    m.update(t10y2y=frame(["2024-06-07", "2024-06-10"], [1, -1]), t10y3m=frame(["2024-06-07"], [2]))
+    monkeypatch.setattr(data, "fetch_macro", lambda key: m)
+    monkeypatch.setattr(data, "fetch_fred_series", lambda *a, **kw: pd.DataFrame())
+    screen.render_section_risk()
+    assert "기준일: 2024-06-07" in str(st.caption.call_args_list)
+    assert "2024-06-10" not in str(st.caption.call_args_list)

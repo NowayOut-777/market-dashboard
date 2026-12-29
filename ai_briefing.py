@@ -1,5 +1,6 @@
 """대시보드 상단 'AI 시장 브리핑' — 페이지에 이미 불러온 지표를 모아 Gemini에게 요약시킨다."""
 
+from math import copysign
 import json
 import threading
 import time
@@ -147,7 +148,8 @@ def build_snapshot() -> dict:
     for name, ticker in config.COMMODITIES_FX.items():
         info = dfetch.fetch_latest_price(ticker)
         if info:
-            entry = {"가격": round(info["price"], 2), "전일대비_%": round(info["change_pct"], 2),
+            change_label = f"{info['compared_to']} 대비_%" if "compared_to" in info else "전일대비_%"
+            entry = {"가격": round(info["price"], 2), change_label: round(info["change_pct"], 2),
                      "기준일": info["as_of"]}
             if ticker.endswith("=F") and abs(info["change_pct"]) >= FUTURES_ROLL_ALERT_PCT:
                 # 연속 선물은 만기 월물 교체 때 가격이 점프한다 — AI가 실제 급등락으로 해석하지 않게 알린다
@@ -228,7 +230,7 @@ def _watch_points(snap: dict, y: pd.DataFrame, h: pd.DataFrame, m: dict, limit: 
     for name, e in snap.get("3대 지수", {}).items():
         gap = e.get("200일선대비_%")
         if gap is not None:
-            text = (f"{name}: 200일선 대비 {gap:+.2f}% — 0% 아래로 내려가면 200일선 하향 이탈" if gap >= 0
+            text = (f"{name}: 200일선 대비 {gap:+.2f}% — 0% 아래로 내려가면 200일선 하향 이탈" if copysign(1, gap) > 0
                     else f"{name}: 200일선 아래 {gap:+.2f}% — 0%를 넘으면 200일선 회복")
             cands.append((abs(gap) / 5, text))
     vol = snap.get("변동성 지수", {})

@@ -1,4 +1,5 @@
 ﻿from datetime import date, datetime
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -203,3 +204,51 @@ def test_gap_still_advances_state(monkeypatch):
     assert state["S&P 500"] == "2025-12-24"
     alert.main()
     assert state["S&P 500"] == "2025-12-24"
+
+
+def judge(monkeypatch, state, series):
+    """main을 한 번 돌려 알린 이벤트를 돌려준다."""
+    sent = []
+    monkeypatch.setattr(alert, "INDICES", {"S&P 500": ("^GSPC", "SPY")})
+    monkeypatch.setattr(alert, "load_state", lambda: json.loads(json.dumps(state)))
+    monkeypatch.setattr(alert, "save_state", lambda values: (state.clear(), state.update(values)))
+    monkeypatch.setattr(alert, "fetch_close_series", lambda *args: (series, "^GSPC"))
+    monkeypatch.setattr(alert, "send_alert", lambda results, triggered: sent.extend(triggered[0]["event_ids"] if triggered else []))
+    alert.main()
+    return [(x.split("|")[1], x.split("|")[2].split()[-2]) for x in sent]
+
+
+def test_filled_session_is_judged_again_with_the_next_day(monkeypatch):
+    s = closes()
+    s.iloc[-2] = 90
+    state = {"S&P 500": str(s.index[-3].date())}
+    assert judge(monkeypatch, state, s.drop(s.index[-2])) == []
+    assert state["recheck"]["S&P 500"]["missing"] == ["2025-12-23"]
+    assert judge(monkeypatch, state, s) == [("2025-12-23", "하향"), ("2025-12-24", "상향"), ("2025-12-24", "근접")]
+    assert state == {"S&P 500": "2025-12-24"}
+    assert judge(monkeypatch, state, s) == []
+
+
+def test_recheck_does_not_resend_the_next_day(monkeypatch):
+    s = closes()
+    s.iloc[-1] = 105
+    state = {"S&P 500": str(s.index[-3].date())}
+    assert judge(monkeypatch, state, s.drop(s.index[-2])) == [("2025-12-24", "상향")]
+    assert judge(monkeypatch, state, s) == []
+    assert state == {"S&P 500": "2025-12-24"}
+
+
+def test_recheck_is_limited_to_recent_sessions(monkeypatch):
+    s = closes()
+    s.iloc[-8] = 90
+    state = {"S&P 500": str(s.index[-9].date())}
+    judge(monkeypatch, state, s.drop(s.index[-8]))
+    assert "recheck" not in state and judge(monkeypatch, state, s) == []
+
+
+def test_state_reads_old_and_new_formats(monkeypatch):
+    from io import StringIO
+    saved = {"S&P 500": "2025-12-23", "recheck": {"S&P 500": {"missing": ["2025-12-22"], "sent": []}}}
+    for content in (saved, {"S&P 500": "2025-12-23"}):
+        monkeypatch.setattr(alert, "open", lambda *a, **kw: StringIO(json.dumps(content)), raising=False)
+        assert alert.load_state() == content

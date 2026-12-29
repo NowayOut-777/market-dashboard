@@ -5,6 +5,7 @@ from typing import Optional
 import pandas as pd
 
 import config
+from market_dates import is_session
 
 
 @dataclass
@@ -13,6 +14,7 @@ class Signal:
     icon: str           # 🟢🟡🟠🔴
     headline: str
     detail: str
+    valid_neutral: bool = False  # 자료 부족이 아닌 중립
 
 
 LEVEL_ICONS = {
@@ -147,7 +149,9 @@ def on_same_dates(a: pd.DataFrame, b: pd.DataFrame, rows: int = 1):
     """
     if a.empty or b.empty:
         return None
-    a, b = (df[["date", "value"]].drop_duplicates("date", keep="last") for df in (a, b))
+    a, b = (df[["date", "value"]].dropna().drop_duplicates("date", keep="last") for df in (a, b))
+    if a.empty or b.empty:
+        return None
     both = a.merge(b, on="date", suffixes=("_a", "_b")).sort_values("date")
     latest = max(a["date"].max(), b["date"].max())
     if len(both) < rows or latest - both["date"].iloc[-1] > pd.Timedelta(days=7):
@@ -157,11 +161,20 @@ def on_same_dates(a: pd.DataFrame, b: pd.DataFrame, rows: int = 1):
 
 def combine_rates(y, h):
     """10년물과 HY 스프레드를 두 지표가 모두 나온 날끼리 맞춰 종합한다."""
-    both = on_same_dates(y, h, rows=6)
-    if both is None:
+    both = on_same_dates(y, h)
+    days = []
+    if both is not None:
+        # 어느 한쪽에라도 자료가 있는 거래일로 5거래일 전을 센다. 월말 주말 값은 거래일이 아니다.
+        days = sorted(d for d in set(y["date"]) | set(h["date"])
+                      if d <= both.index[-1] and is_session(d.date()))[-6:]
+    # 5거래일 전이 채권시장만 쉰 날(콜럼버스 데이 등)이면 바로 앞의 공통된 날과 견준다.
+    start = [d for d in both.index if d <= days[0]][-1:] if len(days) == 6 else []
+    if not start or days[0] - start[0] > pd.Timedelta(days=4):
         return Signal("neutral", _icon("neutral"), "판단 보류", "두 지표의 같은 기간 자료가 필요합니다.")
-    return combine(interpret_10y(both["value_a"]), interpret_hy_spread(both["value_b"]),
-                   _five_day_change_bp(both["value_a"]), _five_day_change_bp(both["value_b"]))
+    # 그날 값과 기준일 값만으로 변동을 낸다. 그 사이의 빈칸은 상관없다.
+    ten, hy = (both[c].loc[start * 5 + [both.index[-1]]] for c in ("value_a", "value_b"))
+    return combine(interpret_10y(ten), interpret_hy_spread(hy),
+                   _five_day_change_bp(ten), _five_day_change_bp(hy))
 
 
 def combine(yield_sig: Signal, hy_sig: Signal,
@@ -203,13 +216,20 @@ CURVE_CAVEAT = ("과거 미국 경기침체에 약 6–24개월 앞서 나타났
                 "침체가 오지 않아 시점을 맞히는 도구로는 한계가 있습니다.")
 
 
+def curve_date(two, three):
+    """두 금리차를 함께 계산하는 날. 계산할 수 없으면 None."""
+    both = on_same_dates(two, three)
+    return None if both is None else both.index[-1]
+
+
 def curve_from_frames(two, three):
     if two.empty or three.empty:
         return interpret_yield_curve(pd.Series(dtype=float), pd.Series(dtype=float))
-    both = on_same_dates(two, three)
-    if both is None:
+    end = curve_date(two, three)
+    if end is None:
         return Signal("neutral", _icon("neutral"), "판단 보류", "두 금리차의 기준일이 크게 다릅니다.")
-    return interpret_yield_curve(both["value_a"], both["value_b"])
+    # 역전 일수는 각 금리차의 관측 이력으로 따로 센다.
+    return interpret_yield_curve(*(df[df["date"] <= end].set_index("date")["value"] for df in (two, three)))
 
 
 def interpret_yield_curve(t10y2y: pd.Series, t10y3m: pd.Series) -> Signal:
@@ -242,7 +262,7 @@ def interpret_yield_curve(t10y2y: pd.Series, t10y3m: pd.Series) -> Signal:
                       "과거 경기침체는 역전 자체보다 역전이 풀린 시점 전후에 시작된 경우가 많아 주의가 필요합니다.")
     if now2 == 0 or now3 == 0:
         return Signal("neutral", _icon("neutral"), f"금리차 0 포함 ({values})",
-                      "금리차가 0이면 두 금리가 같습니다. 음수일 때만 역전입니다.")
+                      "금리차가 0이면 두 금리가 같습니다. 음수일 때만 역전입니다.", valid_neutral=True)
     return Signal("safe", _icon("safe"), f"정상 — 우상향 곡선 ({values})",
                   "장기 금리가 단기 금리보다 높은 정상적인 모양입니다. 채권시장이 경기 침체를 가격에 반영하지 않고 있습니다.")
 
@@ -275,5 +295,7 @@ def combine_cycle(curve_sig: Signal, sahm_sig: Signal) -> Signal:
         "watch": "둔화 조짐 — 주의",
         "danger": "경기침체 신호",
     }
+    if worst == "neutral" and all(s.valid_neutral for s in (curve_sig, sahm_sig) if s.level == "neutral"):
+        headlines["neutral"] = "중립 — 금리차 0 포함"
     return Signal(worst, _icon(worst), headlines[worst],
                   "장단기 금리차(채권시장의 경기 전망)와 삼의 법칙(고용 악화 속도)을 종합한 결과입니다.")

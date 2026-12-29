@@ -96,3 +96,10 @@ def test_empty_summary_not_cached(monkeypatch, fake_clock):
     fake_clock[0] += brief.FAIL_BACKOFF
     assert brief.get_briefing("")["text"] == "복구"
     assert generate.call_count == 2
+
+
+def test_watch_point_keeps_the_sign_after_rounding():
+    snap = {"3대 지수": {"지수": {"200일선대비_%": round((9999.8 / 10000 - 1) * 100, 2)}}}
+    m = {k: pd.DataFrame() for k in ("sahm", "t10y2y", "t10y3m")}
+    result = " ".join(brief._watch_points(snap, pd.DataFrame(), pd.DataFrame(), m))
+    assert "200일선 아래" in result and "회복" in result
